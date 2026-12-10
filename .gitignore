@@ -1,0 +1,26 @@
+# Go build artifacts
+/lazyfin
+/lazyfin.exe
+/bin/
+/dist/
+*.test
+coverage.out
+
+# Local data & backups
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.bak
+
+# Frontend
+web/node_modules/
+web/dist/
+cmd/lazyfin/webdist/*
+!cmd/lazyfin/webdist/.gitkeep
+
+# Env & IDE
+.env
+.env.local
+.DS_Store
+Thumbs.db

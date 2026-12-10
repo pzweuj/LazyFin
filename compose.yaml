@@ -1,0 +1,22 @@
+services:
+  lazyfin:
+    build: .
+    image: lazyfin:local
+    container_name: lazyfin
+    ports:
+      - "127.0.0.1:${LAZYFIN_PORT:-8787}:8787"
+    volumes:
+      - lazyfin_data:/data
+    environment:
+      LAZYFIN_ADDR: ":8787"
+      LAZYFIN_DATA_DIR: "/data"
+      # Optional OpenAI-compatible (chat / responses) LLM settings; leave unset for 100% offline manual mode
+      LAZYFIN_LLM_API_TYPE: "${LAZYFIN_LLM_API_TYPE:-chat}"
+      LAZYFIN_LLM_ENDPOINT: "${LAZYFIN_LLM_ENDPOINT:-}"
+      LAZYFIN_LLM_API_KEY: "${LAZYFIN_LLM_API_KEY:-}"
+      LAZYFIN_LLM_MODEL: "${LAZYFIN_LLM_MODEL:-}"
+      LAZYFIN_LLM_TIMEOUT_SECONDS: "${LAZYFIN_LLM_TIMEOUT_SECONDS:-60}"
+    restart: unless-stopped
+
+volumes:
+  lazyfin_data:
