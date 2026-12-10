@@ -106,7 +106,7 @@ compose.yaml          单服务、单数据卷本地/自托管部署配置
 go test -v ./...
 
 # 构建前端并同步嵌入目录
-cd web && npm install && npm run build
+cd web && npm install && npm run build:embed
 ```
 
 ## 许可证

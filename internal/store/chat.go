@@ -174,11 +174,15 @@ func (s *Store) ConfirmProposal(ctx context.Context, year int, req ConfirmReques
 	}
 
 	s.mu.Lock()
-	// Check idempotency key first
+	// Check idempotency key first (scoped to year to prevent cross-year replay)
 	var cachedResp string
-	err := s.db.QueryRowContext(ctx, `SELECT response_json FROM idempotency_keys WHERE key = ?`, req.IdempotencyKey).Scan(&cachedResp)
+	var cachedYear int
+	err := s.db.QueryRowContext(ctx, `SELECT year, response_json FROM idempotency_keys WHERE key = ?`, req.IdempotencyKey).Scan(&cachedYear, &cachedResp)
 	if err == nil {
 		s.mu.Unlock()
+		if cachedYear != year {
+			return ConfirmResponse{}, fmt.Errorf("%w: idempotency key already used for another year", ErrInvalidOperation)
+		}
 		var resp ConfirmResponse
 		if unErr := json.Unmarshal([]byte(cachedResp), &resp); unErr == nil {
 			resp.Duplicate = true
@@ -191,6 +195,17 @@ func (s *Store) ConfirmProposal(ctx context.Context, year int, req ConfirmReques
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		s.mu.Unlock()
 		return ConfirmResponse{}, err
+	}
+
+	selectedCount := 0
+	for _, op := range req.Operations {
+		if op.Selected {
+			selectedCount++
+		}
+	}
+	if selectedCount == 0 {
+		s.mu.Unlock()
+		return ConfirmResponse{}, fmt.Errorf("%w: 请至少勾选一项候选修改", ErrInvalidOperation)
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -232,6 +247,7 @@ func (s *Store) ConfirmProposal(ctx context.Context, year int, req ConfirmReques
 	}
 
 	now := s.nowISO()
+	today := s.todayDate()
 	applied := 0
 
 	// Apply operations in deterministic dependency order:
@@ -258,7 +274,7 @@ func (s *Store) ConfirmProposal(ctx context.Context, year int, req ConfirmReques
 				}
 				cb.Children = children
 			}
-			if err := applyCandidateBalanceTx(ctx, tx, ver.ID, cb, op.SourceQuote, now); err != nil {
+			if err := applyCandidateBalanceTx(ctx, tx, ver.ID, cb, op.SourceQuote, now, today); err != nil {
 				_ = tx.Rollback()
 				s.mu.Unlock()
 				return ConfirmResponse{}, err
@@ -351,7 +367,7 @@ func (s *Store) ConfirmProposal(ctx context.Context, year int, req ConfirmReques
 			if op.FXRate == nil {
 				continue
 			}
-			if err := upsertFXRateTx(ctx, tx, ver, *op.FXRate); err != nil {
+			if err := upsertFXRateTx(ctx, tx, ver, *op.FXRate, today); err != nil {
 				_ = tx.Rollback()
 				s.mu.Unlock()
 				return ConfirmResponse{}, err
@@ -378,12 +394,32 @@ func (s *Store) ConfirmProposal(ctx context.Context, year int, req ConfirmReques
 	}
 
 	if req.TurnID != "" {
-		_, _ = tx.ExecContext(ctx, `UPDATE chat_turns SET status = 'confirmed' WHERE id = ?`, req.TurnID)
-		// Also resolve any earlier pending clarification turns in the same year that this turn superseded
-		_, _ = tx.ExecContext(ctx, `
-			UPDATE chat_turns SET status = 'confirmed'
-			WHERE year = ? AND status = 'pending' AND created_at <= (SELECT created_at FROM chat_turns WHERE id = ?)
-		`, year, req.TurnID)
+		_, _ = tx.ExecContext(ctx, `UPDATE chat_turns SET status = 'confirmed' WHERE id = ? AND year = ?`, req.TurnID, year)
+		// Only auto-resolve earlier pending turns that had NO operations (i.e., clarifying-only turns),
+		// preserving any earlier pending turns whose independent candidate operations haven't been confirmed yet.
+		rows, qErr := tx.QueryContext(ctx, `
+			SELECT id, proposal_json FROM chat_turns
+			WHERE year = ? AND status = 'pending' AND id != ?
+			  AND created_at <= (SELECT created_at FROM chat_turns WHERE id = ?)
+		`, year, req.TurnID, req.TurnID)
+		if qErr == nil {
+			var clarifyOnlyIDs []string
+			for rows.Next() {
+				var tid, pJSON string
+				if err := rows.Scan(&tid, &pJSON); err == nil {
+					var stub struct {
+						Operations []json.RawMessage `json:"operations"`
+					}
+					if json.Unmarshal([]byte(pJSON), &stub) == nil && len(stub.Operations) == 0 {
+						clarifyOnlyIDs = append(clarifyOnlyIDs, tid)
+					}
+				}
+			}
+			_ = rows.Close()
+			for _, tid := range clarifyOnlyIDs {
+				_, _ = tx.ExecContext(ctx, `UPDATE chat_turns SET status = 'confirmed' WHERE id = ?`, tid)
+			}
+		}
 	}
 
 	stubResp := ConfirmResponse{AppliedCount: applied, Duplicate: false}
@@ -414,7 +450,7 @@ func (s *Store) ConfirmProposal(ctx context.Context, year int, req ConfirmReques
 	}, nil
 }
 
-func applyCandidateBalanceTx(ctx context.Context, tx *sql.Tx, versionID string, cb CandidateBalanceOp, fallbackQuote, now string) error {
+func applyCandidateBalanceTx(ctx context.Context, tx *sql.Tx, versionID string, cb CandidateBalanceOp, fallbackQuote, now, today string) error {
 	quote := cb.SourceQuote
 	if quote == "" {
 		quote = fallbackQuote
@@ -439,7 +475,7 @@ func applyCandidateBalanceTx(ctx context.Context, tx *sql.Tx, versionID string, 
 		SourceQuote:    quote,
 		Confirmed:      true,
 	}
-	parentID, err := upsertBalanceItemTx(ctx, tx, versionID, parentIn, now)
+	parentID, err := upsertBalanceItemTx(ctx, tx, versionID, parentIn, now, today)
 	if err != nil {
 		return err
 	}
@@ -490,7 +526,7 @@ func applyCandidateBalanceTx(ctx context.Context, tx *sql.Tx, versionID string, 
 				SourceQuote:    chQuote,
 				Confirmed:      true,
 			}
-			if _, err := upsertBalanceItemTx(ctx, tx, versionID, childIn, now); err != nil {
+			if _, err := upsertBalanceItemTx(ctx, tx, versionID, childIn, now, today); err != nil {
 				return err
 			}
 		}
@@ -580,9 +616,18 @@ func applyCandidateDeleteBalanceTx(ctx context.Context, tx *sql.Tx, versionID st
 }
 
 func applyPlanPreferenceTx(ctx context.Context, tx *sql.Tx, ver review.ArchiveVersion, pref CandidatePlanPrefOp, now string) error {
-	bals, _ := listBalancesTx(ctx, tx, ver.ID)
-	cfs, _ := listCashflowsTx(ctx, tx, ver.ID)
-	fxs, _ := listFXRatesTx(ctx, tx, ver.ID)
+	bals, err := listBalancesTx(ctx, tx, ver.ID)
+	if err != nil {
+		return err
+	}
+	cfs, err := listCashflowsTx(ctx, tx, ver.ID)
+	if err != nil {
+		return err
+	}
+	fxs, err := listFXRatesTx(ctx, tx, ver.ID)
+	if err != nil {
+		return err
+	}
 	baseSum, _, resolvedCFs := review.ComputeYearSummary(ver, bals, cfs, fxs, nil, nil, nil)
 
 	plan, err := getPlanByBaseYearQuery(ctx, tx, ver.Year)
@@ -613,18 +658,24 @@ func applyPlanPreferenceTx(ctx context.Context, tx *sql.Tx, ver review.ArchiveVe
 		}
 	}
 
-	if pref.ExpectedIncomeMinor != nil {
-		_, _ = tx.ExecContext(ctx, `UPDATE next_year_plans SET expected_income_minor = ?, updated_at = ? WHERE id = ?`, *pref.ExpectedIncomeMinor, now, plan.ID)
+	if pref.ExpectedIncomeMinor != nil && *pref.ExpectedIncomeMinor >= 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE next_year_plans SET expected_income_minor = ?, updated_at = ? WHERE id = ?`, *pref.ExpectedIncomeMinor, now, plan.ID); err != nil {
+			return err
+		}
 	}
-	if pref.LivingExpenseMinor != nil {
-		_, _ = tx.ExecContext(ctx, `UPDATE next_year_plans SET living_and_insurance_minor = ?, updated_at = ? WHERE id = ?`, *pref.LivingExpenseMinor, now, plan.ID)
+	if pref.LivingExpenseMinor != nil && *pref.LivingExpenseMinor >= 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE next_year_plans SET living_and_insurance_minor = ?, updated_at = ? WHERE id = ?`, *pref.LivingExpenseMinor, now, plan.ID); err != nil {
+			return err
+		}
 	}
 	// Apply suggested_preset automatically when the user hasn't manually chosen/saved a scenario yet
 	preset := strings.TrimSpace(pref.SuggestedPreset)
 	if preset != "" && plan.SavedAt == nil && plan.SelectedScenarioID == nil {
 		for _, sc := range plan.Scenarios {
 			if sc.PresetKey == preset {
-				_, _ = tx.ExecContext(ctx, `UPDATE next_year_plans SET selected_scenario_id = ?, updated_at = ? WHERE id = ?`, sc.ID, now, plan.ID)
+				if _, err := tx.ExecContext(ctx, `UPDATE next_year_plans SET selected_scenario_id = ?, updated_at = ? WHERE id = ?`, sc.ID, now, plan.ID); err != nil {
+					return err
+				}
 				break
 			}
 		}

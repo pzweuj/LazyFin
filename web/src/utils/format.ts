@@ -32,13 +32,33 @@ export function minorToInputString(minor: number | undefined | null, currency = 
   return Number.isInteger(val) ? String(val) : val.toFixed(2);
 }
 
+// Exact string-based decimal parser matching Go's big.Rat half-away-from-zero rounding (no IEEE-754 float drift).
 export function inputStringToMinor(raw: string, currency = 'CNY'): number | null {
   const cleaned = raw.replace(/,/g, '').trim();
-  if (!cleaned) return null;
-  const num = Number(cleaned);
-  if (!Number.isFinite(num)) return null;
-  const factor = currencyDigits(currency) === 0 ? 1 : 100;
-  return Math.round(num * factor);
+  if (!cleaned || cleaned.length > 32) return null;
+  const m = cleaned.match(/^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))$/);
+  if (!m) return null;
+
+  const neg = m[1] === '-';
+  const intPart = m[2] || '0';
+  const fracPart = m[3] ?? m[4] ?? '';
+  const digits = currencyDigits(currency);
+
+  const paddedFrac = fracPart.padEnd(digits + 1, '0');
+  const keptFrac = digits > 0 ? paddedFrac.slice(0, digits) : '';
+  const nextDigit = Number(paddedFrac[digits] || '0');
+
+  let combined = BigInt(intPart + keptFrac);
+  if (nextDigit >= 5) {
+    combined += 1n;
+  }
+  if (neg && combined !== 0n) {
+    combined = -combined;
+  }
+  if (combined > BigInt(Number.MAX_SAFE_INTEGER) || combined < BigInt(Number.MIN_SAFE_INTEGER)) {
+    return null;
+  }
+  return Number(combined);
 }
 
 export function formatRateMicro(rateMicro: number | undefined | null): string {
@@ -179,7 +199,31 @@ export function makeIdempotencyKey(): string {
   return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export const CURRENCY_OPTIONS = ['CNY', 'USD', 'HKD', 'EUR', 'GBP', 'JPY', 'SGD', 'AUD', 'CAD'];
+export const CURRENCY_OPTIONS = [
+  'CNY',
+  'USD',
+  'HKD',
+  'EUR',
+  'GBP',
+  'JPY',
+  'SGD',
+  'AUD',
+  'CAD',
+  'CHF',
+  'TWD',
+  'KRW',
+];
+
+export function buildCurrencyOptions(...extras: Array<string | undefined | null>): string[] {
+  const list = [...CURRENCY_OPTIONS];
+  for (const raw of extras) {
+    const code = (raw || '').trim().toUpperCase();
+    if (code && !list.includes(code)) {
+      list.push(code);
+    }
+  }
+  return list;
+}
 
 export const ASSET_CATEGORIES = [
   { value: 'cash', label: '现金' },

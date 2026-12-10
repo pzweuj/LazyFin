@@ -3,12 +3,13 @@ import { api } from '../api/client';
 import type { BalanceItem, YearDetailResponse } from '../types';
 import {
   ASSET_CATEGORIES,
-  CURRENCY_OPTIONS,
+  buildCurrencyOptions,
   categoryLabel,
   categoryTagClass,
   formatDateShort,
   formatMoney,
   formatRateMicro,
+  inputStringToMinor,
   minorToInputString,
   sourceTypeLabel,
   todayISO,
@@ -68,6 +69,7 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
   const [fxRate, setFxRate] = useState('');
   const [fxDate, setFxDate] = useState(todayISO());
   const [fxSource, setFxSource] = useState('手工录入');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const openQuickFX = (currency: string) => {
     setFxFrom(currency);
@@ -96,11 +98,20 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
       }
     }
     const list: { item: BalanceItem; isChild: boolean; hasChildren: boolean }[] = [];
+    const seen = new Set<string>();
     for (const p of parents) {
       const ch = childrenByParent.get(p.id) || [];
       list.push({ item: p, isChild: false, hasChildren: ch.length > 0 });
+      seen.add(p.id);
       for (const c of ch) {
         list.push({ item: c, isChild: true, hasChildren: false });
+        seen.add(c.id);
+      }
+    }
+    // Defensive fallback: never silently hide an item if an unexpected orphan link exists
+    for (const b of balances) {
+      if (!seen.has(b.id)) {
+        list.push({ item: b, isChild: Boolean(b.parent_item_id), hasChildren: false });
       }
     }
     return list;
@@ -110,8 +121,24 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
     () =>
       balances.some((b) => b.currency !== reportCurr) ||
       (detail.cashflows || []).some((c) => c.currency !== reportCurr) ||
+      (version.self_reported_savings_minor !== undefined &&
+        Boolean(version.self_reported_savings_currency) &&
+        version.self_reported_savings_currency !== reportCurr) ||
       fx_rates.length > 0,
-    [balances, detail.cashflows, fx_rates, reportCurr]
+    [balances, detail.cashflows, fx_rates, reportCurr, version.self_reported_savings_currency, version.self_reported_savings_minor]
+  );
+
+  const currencyChoices = useMemo(
+    () =>
+      buildCurrencyOptions(
+        reportCurr,
+        balCurr,
+        fxFrom,
+        ...(summary.missing_fx_currencies || []),
+        ...balances.map((b) => b.currency),
+        ...fx_rates.map((r) => r.from_currency)
+      ),
+    [reportCurr, balCurr, fxFrom, summary.missing_fx_currencies, balances, fx_rates]
   );
 
   const selectedBalance = balances.find((b) => b.id === selectedRowId) || null;
@@ -152,6 +179,11 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
   const submitBalance = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!balName.trim() || !balAmount.trim()) return;
+    const parsedMinor = inputStringToMinor(balAmount, balCurr);
+    if (parsedMinor === null || parsedMinor < 0) {
+      onToast('请输入有效的非负金额（负债请直接填正数本金）');
+      return;
+    }
     try {
       const updated = await api.upsertBalance(year, {
         id: balEditId,
@@ -185,11 +217,26 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
     try {
       const updated = await api.deleteBalance(year, id);
       const forked = version.status === 'archived' && updated.version.status === 'draft';
+      setConfirmDeleteId(null);
       if (selectedRowId === id) onSelectRow(null);
       onDetailChange(updated);
       onToast('已删除该条余额' + (forked ? '（已自动派生修订草稿，原归档版保留）' : ''));
     } catch (err) {
       onToast(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const handleDeleteFX = async (fromCurrency: string) => {
+    try {
+      const updated = await api.deleteFX(year, fromCurrency);
+      const forked = version.status === 'archived' && updated.version.status === 'draft';
+      onDetailChange(updated);
+      onToast(
+        `已移除 ${fromCurrency} → ${reportCurr} 汇率` +
+          (forked ? '（已自动派生修订草稿，原归档版保留）' : '')
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '删除汇率失败');
     }
   };
 
@@ -337,7 +384,7 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
                 value={balCurr}
                 onChange={(e) => setBalCurr(e.target.value)}
               >
-                {CURRENCY_OPTIONS.map((c) => (
+                {currencyChoices.map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
@@ -407,7 +454,7 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
                 value={fxFrom}
                 onChange={(e) => setFxFrom(e.target.value)}
               >
-                {CURRENCY_OPTIONS.filter((c) => c !== reportCurr).map((c) => (
+                {currencyChoices.filter((c) => c !== reportCurr).map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
@@ -706,13 +753,33 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
                 </button>
               )}
               {!isViewingOldVersion && selectedBalance.source_type !== 'derived_remainder' && (
-                <button
-                  type="button"
-                  className="btn btn-danger-ghost btn-sm"
-                  onClick={() => handleDeleteBalance(selectedBalance.id)}
-                >
-                  删除
-                </button>
+                confirmDeleteId === selectedBalance.id ? (
+                  <div style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn btn-danger-ghost btn-sm"
+                      style={{ borderColor: 'var(--tag-debt-border)' }}
+                      onClick={() => handleDeleteBalance(selectedBalance.id)}
+                    >
+                      确认删除{balances.some((c) => c.parent_item_id === selectedBalance.id) ? '（含子项）' : ''}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setConfirmDeleteId(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-danger-ghost btn-sm"
+                    onClick={() => setConfirmDeleteId(selectedBalance.id)}
+                  >
+                    删除
+                  </button>
+                )
               )}
               <button
                 type="button"
@@ -767,20 +834,38 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
                   1 {r.from_currency} = {formatRateMicro(r.rate_micro)} {r.to_currency} (
                   {r.rate_date} · {r.source})
                   {!isViewingOldVersion && (
-                    <button
-                      type="button"
-                      style={{
-                        border: 'none',
-                        background: 'transparent',
-                        cursor: 'pointer',
-                        padding: '0 0 0 4px',
-                        color: 'inherit',
-                      }}
-                      onClick={() => openQuickFX(r.from_currency)}
-                      title="手工覆盖此汇率"
-                    >
-                      ✎
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          cursor: 'pointer',
+                          padding: '0 0 0 4px',
+                          color: 'inherit',
+                        }}
+                        onClick={() => openQuickFX(r.from_currency)}
+                        title="手工覆盖此汇率"
+                      >
+                        ✎
+                      </button>
+                      <button
+                        type="button"
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          cursor: 'pointer',
+                          padding: '0 0 0 4px',
+                          color: 'inherit',
+                          opacity: 0.75,
+                        }}
+                        onClick={() => handleDeleteFX(r.from_currency)}
+                        title={`删除 ${r.from_currency} 汇率`}
+                        aria-label={`删除 ${r.from_currency} 汇率`}
+                      >
+                        ×
+                      </button>
+                    </>
                   )}
                 </span>
               ))

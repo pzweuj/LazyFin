@@ -8,6 +8,7 @@ services:
     volumes:
       - lazyfin_data:/data
     environment:
+      TZ: "${TZ:-Asia/Shanghai}"
       LAZYFIN_ADDR: ":8787"
       LAZYFIN_DATA_DIR: "/data"
       # Optional OpenAI-compatible (chat / responses) LLM settings; leave unset for 100% offline manual mode
@@ -16,6 +17,7 @@ services:
       LAZYFIN_LLM_API_KEY: "${LAZYFIN_LLM_API_KEY:-}"
       LAZYFIN_LLM_MODEL: "${LAZYFIN_LLM_MODEL:-}"
       LAZYFIN_LLM_TIMEOUT_SECONDS: "${LAZYFIN_LLM_TIMEOUT_SECONDS:-60}"
+      # Optional per-role overrides: LAZYFIN_AGENT_PRO_* / LAZYFIN_AGENT_CON_* / LAZYFIN_AGENT_DECISION_*
     restart: unless-stopped
 
 volumes:

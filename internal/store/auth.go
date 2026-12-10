@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -48,10 +49,11 @@ func (s *Store) HasAnyUser(ctx context.Context) (bool, error) {
 // SetupSingleUser creates the single local user account (fails if a user already exists).
 func (s *Store) SetupSingleUser(ctx context.Context, username, password string) (AuthUser, string, error) {
 	username = strings.TrimSpace(username)
-	if len(username) < 2 || len(username) > 64 {
+	uLen := utf8.RuneCountInString(username)
+	if uLen < 2 || uLen > 64 {
 		return AuthUser{}, "", fmt.Errorf("%w: 用户名长度需在 2-64 位之间", ErrInvalidOperation)
 	}
-	if len(password) < 6 {
+	if utf8.RuneCountInString(password) < 6 {
 		return AuthUser{}, "", fmt.Errorf("%w: 密码长度至少为 6 位", ErrInvalidOperation)
 	}
 
@@ -92,20 +94,20 @@ func (s *Store) SetupSingleUser(ctx context.Context, username, password string) 
 }
 
 // Login verifies username and password and issues a fresh session token.
+// Expensive PBKDF2 verification runs outside the store mutex so concurrent reads/writes are never stalled.
 func (s *Store) Login(ctx context.Context, username, password string) (AuthUser, string, error) {
 	username = strings.TrimSpace(username)
 	if username == "" || password == "" {
 		return AuthUser{}, "", ErrInvalidCredentials
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var u AuthUser
 	var storedHash string
+	s.mu.RLock()
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, username, password_hash, created_at FROM users WHERE lower(username) = lower(?)
 	`, username).Scan(&u.ID, &u.Username, &storedHash, &u.CreatedAt)
+	s.mu.RUnlock()
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return AuthUser{}, "", ErrInvalidCredentials
@@ -117,8 +119,11 @@ func (s *Store) Login(ctx context.Context, username, password string) (AuthUser,
 		return AuthUser{}, "", ErrInvalidCredentials
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	// Clean expired sessions opportunistically
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM user_sessions WHERE expires_at < ?`, nowISO())
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM user_sessions WHERE expires_at < ?`, s.nowISO())
 
 	token, err := s.createSessionLocked(ctx, u.ID)
 	if err != nil {
@@ -153,7 +158,7 @@ func (s *Store) ValidateSession(ctx context.Context, rawToken string) (AuthUser,
 		return AuthUser{}, err
 	}
 	exp, err := time.Parse(time.RFC3339, expiresAt)
-	if err != nil || time.Now().UTC().After(exp) {
+	if err != nil || s.now().UTC().After(exp) {
 		return AuthUser{}, ErrUnauthorized
 	}
 	return u, nil
@@ -174,15 +179,14 @@ func (s *Store) RevokeSession(ctx context.Context, rawToken string) error {
 // ChangePassword updates the user's password after verifying the current password,
 // revoking other sessions and issuing a fresh session token.
 func (s *Store) ChangePassword(ctx context.Context, userID, currentPassword, newPassword string) (string, error) {
-	if len(newPassword) < 6 {
+	if utf8.RuneCountInString(newPassword) < 6 {
 		return "", fmt.Errorf("%w: 新密码长度至少为 6 位", ErrInvalidOperation)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var storedHash string
+	s.mu.RLock()
 	err := s.db.QueryRowContext(ctx, `SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&storedHash)
+	s.mu.RUnlock()
 	if err != nil {
 		return "", ErrUnauthorized
 	}
@@ -194,7 +198,11 @@ func (s *Store) ChangePassword(ctx context.Context, userID, currentPassword, new
 	if err != nil {
 		return "", err
 	}
-	now := nowISO()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.nowISO()
 	if _, err := s.db.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, userID); err != nil {
 		return "", err
 	}
@@ -205,15 +213,20 @@ func (s *Store) ChangePassword(ctx context.Context, userID, currentPassword, new
 // ResetSingleUserPassword resets the single local user's password via trusted host CLI,
 // revoking all active sessions.
 func (s *Store) ResetSingleUserPassword(ctx context.Context, newPassword string) (AuthUser, error) {
-	if len(newPassword) < 6 {
+	if utf8.RuneCountInString(newPassword) < 6 {
 		return AuthUser{}, fmt.Errorf("%w: 新密码长度至少为 6 位", ErrInvalidOperation)
+	}
+
+	newHash, err := hashPassword(newPassword)
+	if err != nil {
+		return AuthUser{}, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var u AuthUser
-	err := s.db.QueryRowContext(ctx, `SELECT id, username, created_at FROM users ORDER BY created_at ASC LIMIT 1`).Scan(&u.ID, &u.Username, &u.CreatedAt)
+	err = s.db.QueryRowContext(ctx, `SELECT id, username, created_at FROM users ORDER BY created_at ASC LIMIT 1`).Scan(&u.ID, &u.Username, &u.CreatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return AuthUser{}, ErrNotFound
@@ -221,11 +234,7 @@ func (s *Store) ResetSingleUserPassword(ctx context.Context, newPassword string)
 		return AuthUser{}, err
 	}
 
-	newHash, err := hashPassword(newPassword)
-	if err != nil {
-		return AuthUser{}, err
-	}
-	now := nowISO()
+	now := s.nowISO()
 	if _, err := s.db.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, u.ID); err != nil {
 		return AuthUser{}, err
 	}
@@ -280,7 +289,7 @@ func (s *Store) createSessionLocked(ctx context.Context, userID string) (string,
 		return "", err
 	}
 	rawToken := base64.RawURLEncoding.EncodeToString(buf)
-	now := time.Now().UTC()
+	now := s.now().UTC()
 	exp := now.Add(sessionTTL).Format(time.RFC3339)
 
 	if _, err := s.db.ExecContext(ctx, `

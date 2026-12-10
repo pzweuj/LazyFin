@@ -42,15 +42,19 @@ func ComputePivot(req PivotRequest, datasets []YearDataset) PivotResult {
 	noCrossYearNote := ""
 	multiYearSplitApplied := false
 
-	// Count distinct years actually included after yearFilter
+	// Count distinct years and distinct report currencies actually included after yearFilter
 	includedYearSet := make(map[int]bool)
+	includedReportCurrSet := make(map[string]bool)
 	for _, ds := range datasets {
 		if len(yearFilter) > 0 && !yearFilter[ds.Version.Year] {
 			continue
 		}
 		includedYearSet[ds.Version.Year] = true
+		includedReportCurrSet[NormalizeCurrency(ds.Version.ReportCurrency)] = true
 	}
 	multiYear := len(includedYearSet) > 1
+	mixedReportCurrencies := req.ReportCurrency == "" && req.ValueMode == "converted" && len(includedReportCurrSet) > 1
+	mixedCurrencyNote := ""
 
 	// Spec rule: "跨年看余额时，每年独立小计，关闭跨年份余额总和。"
 	if req.ColDim == "year" && isBalanceMetric {
@@ -62,6 +66,16 @@ func ComputePivot(req PivotRequest, datasets []YearDataset) PivotResult {
 		multiYearSplitApplied = true
 		showRowTotals = false
 		noCrossYearNote = "当前选中了多个年度，时点余额不可跨年叠加，已自动按年度分列并关闭横向加总。"
+	}
+	// Hard financial invariant: NEVER sum heterogeneous report currencies across years when no unified target currency is specified!
+	if mixedReportCurrencies {
+		showRowTotals = false
+		var currs []string
+		for c := range includedReportCurrSet {
+			currs = append(currs, c)
+		}
+		sort.Strings(currs)
+		mixedCurrencyNote = fmt.Sprintf("所选年度采用了不同的报告币种（%s），已按各自币种分列并关闭跨币种横向加总；如需统一折算，请在上方指定目标报告币种。", strings.Join(currs, "、"))
 	}
 	// Spec rule: "原币视图按币种分栏" -> cannot sum heterogeneous currencies across columns into a single row total.
 	if req.ValueMode == "original" && req.ColDim == "currency" {
@@ -187,6 +201,12 @@ func ComputePivot(req PivotRequest, datasets []YearDataset) PivotResult {
 					// Keep original currency segregated in column key if multiple currencies exist
 					ck = ck + "|" + b.Currency
 					cLabel = cLabel + " (" + b.Currency + ")"
+				} else if mixedReportCurrencies {
+					// Keep distinct annual report currencies explicitly segregated and labeled
+					if !multiYearSplitApplied && req.ColDim != "year" {
+						ck = ck + "|" + targetCurr
+					}
+					cLabel = cLabel + " (" + targetCurr + ")"
 				}
 
 				// Avoid overwriting a clean account label with a derived remainder label
@@ -196,7 +216,7 @@ func ComputePivot(req PivotRequest, datasets []YearDataset) PivotResult {
 				colLabels[ck] = cLabel
 
 				var valPtr *int64
-				dispCurr := reportCurr
+				dispCurr := targetCurr
 				missingFX := false
 				if req.ValueMode == "original" {
 					v := b.AmountMinor * sign
@@ -275,13 +295,18 @@ func ComputePivot(req PivotRequest, datasets []YearDataset) PivotResult {
 				if req.ValueMode == "original" && req.ColDim != "currency" {
 					ck = ck + "|" + cf.Currency
 					cLabel = cLabel + " (" + cf.Currency + ")"
+				} else if mixedReportCurrencies {
+					if req.ColDim != "year" {
+						ck = ck + "|" + targetCurr
+					}
+					cLabel = cLabel + " (" + targetCurr + ")"
 				}
 
 				rowLabels[rk] = rLabel
 				colLabels[ck] = cLabel
 
 				var valPtr *int64
-				dispCurr := reportCurr
+				dispCurr := targetCurr
 				missingFX := false
 				if req.ValueMode == "original" {
 					v := cf.AmountMinor * sign
@@ -420,6 +445,7 @@ func ComputePivot(req PivotRequest, datasets []YearDataset) PivotResult {
 		ShowRowTotals:         showRowTotals && req.ValueMode == "converted",
 		MultiYearSplitApplied: multiYearSplitApplied,
 		NoCrossYearNote:       noCrossYearNote,
+		MixedCurrencyNote:     mixedCurrencyNote,
 		AllocationNote:        allocationNote,
 		Columns:               columns,
 		Rows:                  rows,
@@ -503,12 +529,12 @@ func directionLabel(dir string) string {
 func cashflowRowKey(dim string, cf CashflowItem) (string, string) {
 	switch dim {
 	case "category":
-		return cf.Category, CategoryLabel(cf.Category)
+		return cf.Direction + ":" + cf.Category, CategoryLabel(cf.Category)
 	case "account":
 		if cf.Name != "" {
-			return cf.Name, cf.Name
+			return cf.Direction + ":" + cf.Name, cf.Name
 		}
-		return cf.Category, CategoryLabel(cf.Category)
+		return cf.Direction + ":" + cf.Category, CategoryLabel(cf.Category)
 	default:
 		return cf.Direction, directionLabel(cf.Direction)
 	}
@@ -522,7 +548,7 @@ func cashflowColKey(dim string, year int, cf CashflowItem) (string, string) {
 	case "currency":
 		return cf.Currency, cf.Currency
 	case "category":
-		return cf.Category, CategoryLabel(cf.Category)
+		return cf.Direction + ":" + cf.Category, CategoryLabel(cf.Category)
 	default:
 		return cf.Direction, directionLabel(cf.Direction)
 	}
@@ -535,6 +561,12 @@ var categoryRank = map[string]int{
 	CatOtherAsset:   4,
 	CatUnclassified: 5,
 	CatDebt:         6,
+}
+
+var directionRank = map[string]int{
+	DirIncome:     1,
+	DirExpense:    2,
+	DirAllocation: 3,
 }
 
 func sortPivotKeys(keys []string, dim string) {
@@ -551,16 +583,26 @@ func sortPivotKeys(keys []string, dim string) {
 			}
 			a, b = ap[1], bp[1]
 		}
+		aBase := strings.Split(a, "|")[0]
+		bBase := strings.Split(b, "|")[0]
+		// Handle cashflow semantic direction ordering (income -> expense -> allocation)
+		aDir := strings.SplitN(aBase, ":", 2)[0]
+		bDir := strings.SplitN(bBase, ":", 2)[0]
+		if ra, oka := directionRank[aDir]; oka {
+			if rb, okb := directionRank[bDir]; okb && ra != rb {
+				return ra < rb
+			}
+		}
 		if dim == "category" {
-			ra, oka := categoryRank[strings.Split(a, "|")[0]]
-			rb, okb := categoryRank[strings.Split(b, "|")[0]]
+			ra, oka := categoryRank[aBase]
+			rb, okb := categoryRank[bBase]
 			if oka && okb && ra != rb {
 				return ra < rb
 			}
 		}
 		if dim == "year" {
-			ya, erra := strconv.Atoi(strings.Split(a, "|")[0])
-			yb, errb := strconv.Atoi(strings.Split(b, "|")[0])
+			ya, erra := strconv.Atoi(aBase)
+			yb, errb := strconv.Atoi(bBase)
 			if erra == nil && errb == nil && ya != yb {
 				return ya < yb
 			}

@@ -82,3 +82,40 @@ func TestFetcherHistoricalDateForPastYear(t *testing.T) {
 		t.Fatalf("expected TWD listed as missing for historical ECB query, got %v", missing)
 	}
 }
+
+func TestFetcherValidationAndRFC1123ZDateParsing(t *testing.T) {
+	erSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":"success","time_last_update_utc":"Wed, 09 Dec 2026 00:00:01 +0000","rates":{"TWD":4.5}}`))
+	}))
+	defer erSrv.Close()
+
+	f := &Fetcher{
+		httpClient:      erSrv.Client(),
+		frankfurterBase: erSrv.URL + "/unused",
+		erAPIBase:       erSrv.URL,
+	}
+
+	// Reject malformed / path-traversal dates & invalid currency codes
+	if _, _, err := f.FetchRatesForDate(context.Background(), "../latest", "CNY", []string{"USD"}); err == nil {
+		t.Fatalf("expected path-traversal date to be rejected")
+	}
+	if _, _, err := f.FetchRatesForDate(context.Background(), "2024-13-40", "CNY", []string{"USD"}); err == nil {
+		t.Fatalf("expected invalid calendar date to be rejected")
+	}
+	if _, _, err := f.FetchRatesForDate(context.Background(), "", "CNY?x=1", []string{"USD"}); err == nil {
+		t.Fatalf("expected invalid currency code to be rejected")
+	}
+
+	// Verify open.er-api RFC1123Z date parses accurately as 2026-12-09 (not fallback to today)
+	rates, missing, err := f.FetchLatestRates(context.Background(), "CNY", []string{"TWD"})
+	if err != nil {
+		t.Fatalf("FetchLatestRates TWD failed: %v", err)
+	}
+	if len(missing) != 0 {
+		t.Fatalf("expected 0 missing, got %v", missing)
+	}
+	if rates["TWD"].RateDate != "2026-12-09" {
+		t.Fatalf("expected RFC1123Z date parsed to 2026-12-09, got %q", rates["TWD"].RateDate)
+	}
+}

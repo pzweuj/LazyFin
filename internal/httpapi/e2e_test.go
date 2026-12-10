@@ -573,3 +573,130 @@ func TestAuthenticatedBackupRestoreSessionHandoffAndPresetSelection(t *testing.T
 		t.Fatalf("expected 200 on overview immediately after restore with refreshed cookie, got %d", ovAfter.Code)
 	}
 }
+
+func TestHealthPrivacyCSPAndLoginRateLimit(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "rate-limit.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	srv := httpapi.NewServer(httpapi.Options{
+		Store: st,
+		Agent: agent.NewClient(agent.TeamConfig{
+			Decision: agent.AgentConfig{
+				Role:     store.AgentRoleDecision,
+				APIType:  store.APITypeChat,
+				Endpoint: "https://secret.internal.example/v1",
+				APIKey:   "sk-top-secret",
+				Model:    "private-model",
+			},
+		}),
+		CSRFCheck: true,
+	})
+
+	// 1. Unauthenticated /api/health must NOT leak LLM config and MUST include CSP header
+	hRec := doReq(t, srv, "GET", "/api/health", nil, false)
+	if hRec.Code != http.StatusOK {
+		t.Fatalf("health failed: %d", hRec.Code)
+	}
+	if strings.Contains(hRec.Body.String(), "llm") || strings.Contains(hRec.Body.String(), "secret.internal") {
+		t.Fatalf("/api/health must not expose llm status or endpoints: %s", hRec.Body.String())
+	}
+	if hRec.Header().Get("Content-Security-Policy") == "" {
+		t.Fatalf("expected Content-Security-Policy header on responses")
+	}
+
+	// 2. Setup user and trigger login rate limiting after repeated wrong passwords
+	setupRec := doReq(t, srv, "POST", "/api/auth/setup", map[string]string{
+		"username": "owner", "password": "correctpassword",
+	}, true)
+	if setupRec.Code != http.StatusOK {
+		t.Fatalf("setup failed: %d", setupRec.Code)
+	}
+
+	var saw429 bool
+	for i := 0; i < 8; i++ {
+		bad := doReq(t, srv, "POST", "/api/auth/login", map[string]string{
+			"username": "owner", "password": "wrongpassword",
+		}, true)
+		if bad.Code == http.StatusTooManyRequests {
+			saw429 = true
+			if bad.Header().Get("Retry-After") == "" {
+				t.Fatalf("expected Retry-After header on 429 response")
+			}
+			break
+		}
+	}
+	if !saw429 {
+		t.Fatalf("expected 429 Too Many Requests after repeated failed logins")
+	}
+}
+
+func TestFastModeStreamAndCopyPriorCashflowsEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "fast-copy.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var hitModels []string
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		m, _ := body["model"].(string)
+		hitModels = append(hitModels, m)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"assistant_reply\":\"快速模式已解析。\",\"operations\":[],\"questions\":[]}"}}]}`))
+	}))
+	defer mockLLM.Close()
+
+	srv := httpapi.NewServer(httpapi.Options{
+		Store: st,
+		Agent: agent.NewClient(agent.TeamConfig{
+			Pro:      agent.AgentConfig{Role: store.AgentRolePro, APIType: store.APITypeChat, Endpoint: mockLLM.URL + "/v1", Model: "pro-model"},
+			Con:      agent.AgentConfig{Role: store.AgentRoleCon, APIType: store.APITypeChat, Endpoint: mockLLM.URL + "/v1", Model: "con-model"},
+			Decision: agent.AgentConfig{Role: store.AgentRoleDecision, APIType: store.APITypeChat, Endpoint: mockLLM.URL + "/v1", Model: "decision-model"},
+		}),
+		CSRFCheck:    true,
+		AuthDisabled: true,
+	})
+
+	// Seed 2025 with recurring salary + one-off travel, archive 2025, create 2026
+	_ = doReq(t, srv, "POST", "/api/years", map[string]any{"year": 2025, "report_currency": "CNY"}, true)
+	_ = doReq(t, srv, "POST", "/api/years/2025/cashflows", map[string]any{"direction": "income", "category": "salary", "name": "年薪", "amount": "300000", "currency": "CNY"}, true)
+	_ = doReq(t, srv, "POST", "/api/years/2025/cashflows", map[string]any{"direction": "expense", "category": "travel", "name": "海岛游", "amount": "20000", "currency": "CNY"}, true)
+	_ = doReq(t, srv, "POST", "/api/years/2025/archive", nil, true)
+	_ = doReq(t, srv, "POST", "/api/years", map[string]any{"year": 2026, "report_currency": "CNY"}, true)
+
+	// 1. Copy prior recurring cashflows endpoint
+	cpRec := doReq(t, srv, "POST", "/api/years/2026/cashflows/copy-prior", nil, true)
+	if cpRec.Code != http.StatusOK {
+		t.Fatalf("copy-prior failed: %d %s", cpRec.Code, cpRec.Body.String())
+	}
+	var cpResp struct {
+		Copied int                      `json:"copied"`
+		Detail store.YearDetailResponse `json:"detail"`
+	}
+	_ = json.Unmarshal(cpRec.Body.Bytes(), &cpResp)
+	if cpResp.Copied != 1 || len(cpResp.Detail.Cashflows) != 1 || cpResp.Detail.Cashflows[0].Name != "年薪" {
+		t.Fatalf("unexpected copy-prior response: %+v", cpResp)
+	}
+
+	// 2. Fast-mode SSE stream calls only decision-model
+	streamRec := doReq(t, srv, "POST", "/api/years/2026/chat/stream", map[string]any{
+		"message": "确认以上数据",
+		"mode":    "fast",
+	}, true)
+	if streamRec.Code != http.StatusOK {
+		t.Fatalf("fast chat stream failed: %d %s", streamRec.Code, streamRec.Body.String())
+	}
+	if len(hitModels) != 1 || hitModels[0] != "decision-model" {
+		t.Fatalf("expected fast stream to call only decision-model, got %v", hitModels)
+	}
+	if !strings.Contains(streamRec.Body.String(), "event: done") {
+		t.Fatalf("expected done SSE event in fast mode stream: %s", streamRec.Body.String())
+	}
+}

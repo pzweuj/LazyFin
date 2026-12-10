@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { YearDetailResponse, YearOverviewItem } from '../types';
 import {
-  CURRENCY_OPTIONS,
+  buildCurrencyOptions,
   formatDateTimeShort,
   formatMoney,
   formatVersionLabel,
@@ -60,7 +60,9 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
   const isHistoricalYear = year < currentYear;
 
   const [notes, setNotes] = useState(version.notes || '');
+  const [notesStatus, setNotesStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [archiving, setArchiving] = useState(false);
+  const [confirmArchiveIncomplete, setConfirmArchiveIncomplete] = useState(false);
   const [unarchiving, setUnarchiving] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [confirmDeleteYear, setConfirmDeleteYear] = useState(false);
@@ -68,11 +70,100 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
   const [quickFXRequest, setQuickFXRequest] = useState<{ currency: string; seq: number } | null>(
     null
   );
+  // Lightweight version diff viewer against previous version
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [prevVersionDetail, setPrevVersionDetail] = useState<YearDetailResponse | null>(null);
+
+  const curVerIdx = versions.findIndex((v) => v.id === version.id);
+  const prevVersion = curVerIdx >= 0 && curVerIdx + 1 < versions.length ? versions[curVerIdx + 1] : null;
+  const hasPriorYear = years.some((y) => y.year < year);
 
   useEffect(() => {
     setNotes(version.notes || '');
+    setNotesStatus('idle');
     setConfirmDeleteYear(false);
+    setConfirmArchiveIncomplete(false);
+    setDiffOpen(false);
+    setPrevVersionDetail(null);
   }, [version.id, version.notes, year]);
+
+  const toggleVersionDiff = async () => {
+    if (!prevVersion) return;
+    if (diffOpen) {
+      setDiffOpen(false);
+      return;
+    }
+    setDiffOpen(true);
+    if (prevVersionDetail && prevVersionDetail.version.id === prevVersion.id) return;
+    setDiffLoading(true);
+    try {
+      const prevDet = await api.getYear(year, prevVersion.id);
+      setPrevVersionDetail(prevDet);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '加载上一版本失败');
+      setDiffOpen(false);
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  const versionDiffItems = React.useMemo(() => {
+    if (!prevVersionDetail) return null;
+    const prevByAcc = new Map<string, { label: string; minor: number; currency: string }>();
+    for (const b of prevVersionDetail.balances) {
+      if (!b.include_in_total) continue;
+      const sign = b.item_type === 'liability' ? -1 : 1;
+      const key = `${b.account_id}:${b.display_name}`;
+      prevByAcc.set(key, {
+        label: b.display_name,
+        minor: (b.converted_minor ?? b.amount_minor) * sign,
+        currency: b.converted_minor !== undefined ? prevVersionDetail.summary.report_currency : b.currency,
+      });
+    }
+    const currByAcc = new Map<string, { label: string; minor: number; currency: string }>();
+    for (const b of detail.balances) {
+      if (!b.include_in_total) continue;
+      const sign = b.item_type === 'liability' ? -1 : 1;
+      const key = `${b.account_id}:${b.display_name}`;
+      currByAcc.set(key, {
+        label: b.display_name,
+        minor: (b.converted_minor ?? b.amount_minor) * sign,
+        currency: b.converted_minor !== undefined ? reportCurr : b.currency,
+      });
+    }
+    const changes: { kind: 'added' | 'removed' | 'changed'; label: string; detailText: string }[] = [];
+    for (const [k, cur] of currByAcc) {
+      const prev = prevByAcc.get(k);
+      if (!prev) {
+        changes.push({
+          kind: 'added',
+          label: cur.label,
+          detailText: `新增 ${formatMoney(cur.minor, cur.currency)} ${cur.currency}`,
+        });
+      } else if (prev.minor !== cur.minor || prev.currency !== cur.currency) {
+        changes.push({
+          kind: 'changed',
+          label: cur.label,
+          detailText: `${formatMoney(prev.minor, prev.currency)} → ${formatMoney(cur.minor, cur.currency)} ${cur.currency}`,
+        });
+      }
+    }
+    for (const [k, prev] of prevByAcc) {
+      if (!currByAcc.has(k)) {
+        changes.push({
+          kind: 'removed',
+          label: prev.label,
+          detailText: `移除（原 ${formatMoney(prev.minor, prev.currency)} ${prev.currency}）`,
+        });
+      }
+    }
+    const sameCurr = prevVersionDetail.summary.report_currency === reportCurr;
+    const nwDelta = sameCurr
+      ? summary.net_worth_minor - prevVersionDetail.summary.net_worth_minor
+      : null;
+    return { changes, nwDelta, prevCurr: prevVersionDetail.summary.report_currency };
+  }, [prevVersionDetail, detail.balances, reportCurr, summary.net_worth_minor]);
 
   const handleConfirmCarryOverAll = async () => {
     try {
@@ -84,7 +175,8 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
     }
   };
 
-  const handleArchive = async () => {
+  const doArchiveNow = async () => {
+    setConfirmArchiveIncomplete(false);
     setArchiving(true);
     try {
       const updated = await api.archiveYear(year);
@@ -94,6 +186,25 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
       onToast(err instanceof Error ? err.message : '归档失败');
     } finally {
       setArchiving(false);
+    }
+  };
+
+  const handleArchive = () => {
+    const hasPendingIssues =
+      summary.unconfirmed_carry_over_count > 0 || (summary.missing_fx_currencies?.length || 0) > 0;
+    if (hasPendingIssues && !confirmArchiveIncomplete) {
+      setConfirmArchiveIncomplete(true);
+      return;
+    }
+    void doArchiveNow();
+  };
+
+  const handleExportLedger = async () => {
+    try {
+      await api.exportLedgerCSV([year]);
+      onToast('已导出年度底表 CSV');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '导出表格失败');
     }
   };
 
@@ -152,15 +263,18 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
 
   const handleNotesBlur = async () => {
     if (notes === (version.notes || '') || isViewingOldVersion) return;
+    setNotesStatus('saving');
     try {
       const wasArchived = version.status === 'archived';
       const updated = await api.updateNotes(year, notes);
       onDetailChange(updated);
+      setNotesStatus('saved');
       if (wasArchived && updated.version.status === 'draft') {
         onToast('备忘已保存（已自动派生修订草稿，原归档版保留）');
       }
-    } catch {
-      // ignore background auto-save failure
+    } catch (err) {
+      setNotesStatus('error');
+      onToast(err instanceof Error ? err.message : '备忘保存失败，请点击重试');
     }
   };
 
@@ -197,21 +311,33 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
                 : formatVersionLabel(version)}
             </span>
             {versions.length > 1 && (
-              <select
-                className="select"
-                style={{ width: 'auto', padding: '3px 8px', fontSize: 12 }}
-                value={version.id}
-                onChange={(e) => onSelectVersion(e.target.value)}
-                aria-label="切换历史版本"
-              >
-                {versions.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.status === 'archived'
-                      ? `${formatVersionLabel(v)}（已归档）`
-                      : `${formatVersionLabel(v)}（未归档）`}
-                  </option>
-                ))}
-              </select>
+              <>
+                <select
+                  className="select"
+                  style={{ width: 'auto', padding: '3px 8px', fontSize: 12 }}
+                  value={version.id}
+                  onChange={(e) => onSelectVersion(e.target.value)}
+                  aria-label="切换历史版本"
+                >
+                  {versions.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.status === 'archived'
+                        ? `${formatVersionLabel(v)}（已归档）`
+                        : `${formatVersionLabel(v)}（未归档）`}
+                    </option>
+                  ))}
+                </select>
+                {prevVersion && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ fontSize: 12, padding: '3px 8px' }}
+                    onClick={toggleVersionDiff}
+                  >
+                    {diffOpen ? '收起版本差异' : `对比 ${formatVersionLabel(prevVersion)}`}
+                  </button>
+                )}
+              </>
             )}
           </div>
           <div
@@ -229,7 +355,7 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
                   onChange={(e) => handleChangeCurrency(e.target.value)}
                   aria-label="修改报告币种"
                 >
-                  {CURRENCY_OPTIONS.map((c) => (
+                  {buildCurrencyOptions(reportCurr).map((c) => (
                     <option key={c} value={c}>
                       {c}
                     </option>
@@ -245,11 +371,7 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
         </div>
 
         <div className="header-actions">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => api.exportLedgerCSV([year]).then(() => onToast('已导出年度底表 CSV'))}
-          >
+          <button type="button" className="btn" onClick={handleExportLedger}>
             导出表格
           </button>
           {canDiscardDraft && (
@@ -300,6 +422,99 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
           >
             返回最新版本
           </button>
+        </div>
+      )}
+
+      {diffOpen && prevVersion && (
+        <div className="inspector-box-standalone" style={{ marginBottom: 14 }}>
+          <div className="inspector-head">
+            <strong>
+              版本变动对比：{formatVersionLabel(prevVersion)} → {formatVersionLabel(version)}
+            </strong>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDiffOpen(false)}>
+              收起
+            </button>
+          </div>
+          {diffLoading ? (
+            <div className="muted" style={{ fontSize: 12.5 }}>
+              正在对比历史版本明细……
+            </div>
+          ) : versionDiffItems ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
+              <div>
+                净资产变动：
+                {versionDiffItems.nwDelta !== null ? (
+                  <strong className={`num-inline ${versionDiffItems.nwDelta < 0 ? 'neg' : 'pos'}`}>
+                    {formatMoney(versionDiffItems.nwDelta, reportCurr, { showSign: true })} {reportCurr}
+                  </strong>
+                ) : (
+                  <span className="tag tag-warn">
+                    报告币种由 {versionDiffItems.prevCurr} 变更为 {reportCurr}
+                  </span>
+                )}
+              </div>
+              {versionDiffItems.changes.length === 0 ? (
+                <div className="muted">资产与负债计入项金额无变化（可能仅调整了收支、汇率或备忘）。</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {versionDiffItems.changes.map((ch, idx) => (
+                    <div key={idx} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <span
+                        className={`tag ${
+                          ch.kind === 'added'
+                            ? 'tag-cash'
+                            : ch.kind === 'removed'
+                              ? 'tag-debt'
+                              : 'tag-stock'
+                        }`}
+                        style={{ fontSize: 11 }}
+                      >
+                        {ch.kind === 'added' ? '新增' : ch.kind === 'removed' ? '移除' : '变动'}
+                      </span>
+                      <strong>{ch.label}</strong>
+                      <span className="secondary num-inline">{ch.detailText}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {confirmArchiveIncomplete && (
+        <div className="notice-strip warn" style={{ marginBottom: 14 }}>
+          <div className="notice-text">
+            当前档案仍有{' '}
+            {[
+              summary.unconfirmed_carry_over_count > 0
+                ? `${summary.unconfirmed_carry_over_count} 项沿用上年账户未确认`
+                : '',
+              (summary.missing_fx_currencies?.length || 0) > 0
+                ? `${summary.missing_fx_currencies!.join('、')} 缺少汇率`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('、')}
+            。LazyFin 允许带着待补充项归档，确认直接固化为 {nextArchiveLabelPreview(versions)} 吗？
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setConfirmArchiveIncomplete(false)}
+            >
+              先去补充
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={archiving}
+              onClick={doArchiveNow}
+            >
+              {archiving ? '归档中...' : '仍直接归档'}
+            </button>
+          </div>
         </div>
       )}
 
@@ -460,6 +675,7 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
       {/* SECTION 2: Annual Cashflows */}
       <CashflowSection
         detail={detail}
+        hasPriorYear={hasPriorYear}
         isViewingOldVersion={isViewingOldVersion}
         onDetailChange={onDetailChange}
         onToast={onToast}
@@ -469,7 +685,19 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
       <section className="doc-section section-card">
         <div className="section-head">
           <h2 className="section-title">年度复盘备忘</h2>
-          <span className="section-meta">失焦自动保存</span>
+          <span className="section-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            {notesStatus === 'saving' && '正在保存...'}
+            {notesStatus === 'saved' && '已自动保存'}
+            {notesStatus === 'error' && (
+              <>
+                <span style={{ color: 'var(--tv-red)' }}>保存失败</span>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={handleNotesBlur}>
+                  重试保存
+                </button>
+              </>
+            )}
+            {notesStatus === 'idle' && '失焦自动保存'}
+          </span>
         </div>
         <div style={{ padding: '16px 18px' }}>
           <textarea
@@ -509,13 +737,7 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
                 </button>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() =>
-                    api.exportLedgerCSV([year]).then(() => onToast('已导出年度底表 CSV'))
-                  }
-                >
+                <button type="button" className="btn" onClick={handleExportLedger}>
                   导出表格
                 </button>
                 {version.status === 'draft' ? (

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -64,17 +65,38 @@ func (f *Fetcher) FetchRatesForYear(ctx context.Context, year int, toCurrency st
 	return f.FetchRatesForDate(ctx, "", toCurrency, fromCurrencies)
 }
 
+func isValidCurrencyCode(code string) bool {
+	if len(code) < 3 || len(code) > 5 {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < 'A' || code[i] > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
 // FetchRatesForDate fetches exchange rates for a specific historical date (YYYY-MM-DD) or latest if date is empty.
 func (f *Fetcher) FetchRatesForDate(ctx context.Context, date string, toCurrency string, fromCurrencies []string) (map[string]FetchedRate, []string, error) {
 	to := review.NormalizeCurrency(toCurrency)
+	if !isValidCurrencyCode(to) {
+		return nil, nil, fmt.Errorf("无效的目标币种代码: %q", toCurrency)
+	}
 	date = strings.TrimSpace(date)
 	isHistorical := date != ""
+	if isHistorical {
+		parsed, err := time.Parse("2006-01-02", date)
+		if err != nil || parsed.Format("2006-01-02") != date {
+			return nil, nil, fmt.Errorf("无效的汇率日期格式（需为 YYYY-MM-DD）: %q", date)
+		}
+	}
 
 	want := make([]string, 0, len(fromCurrencies))
 	seen := map[string]bool{to: true}
 	for _, c := range fromCurrencies {
 		nc := review.NormalizeCurrency(c)
-		if nc != "" && !seen[nc] {
+		if isValidCurrencyCode(nc) && !seen[nc] {
 			seen[nc] = true
 			want = append(want, nc)
 		}
@@ -164,14 +186,17 @@ func (f *Fetcher) FetchRatesForDate(ctx context.Context, date string, toCurrency
 func (f *Fetcher) fetchFrankfurter(ctx context.Context, date string, base string, symbols []string) (map[string]json.Number, string, error) {
 	pathSeg := "latest"
 	if date != "" {
-		pathSeg = date
+		pathSeg = url.PathEscape(date)
 	}
-	url := fmt.Sprintf("%s/%s?base=%s&symbols=%s", strings.TrimRight(f.frankfurterBase, "/"), pathSeg, base, strings.Join(symbols, ","))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	q := url.Values{}
+	q.Set("base", base)
+	q.Set("symbols", strings.Join(symbols, ","))
+	reqURL := fmt.Sprintf("%s/%s?%s", strings.TrimRight(f.frankfurterBase, "/"), pathSeg, q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("User-Agent", "LazyFin/0.3")
+	req.Header.Set("User-Agent", "LazyFin")
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
@@ -199,12 +224,12 @@ func (f *Fetcher) fetchFrankfurter(ctx context.Context, date string, base string
 }
 
 func (f *Fetcher) fetchOpenERAPI(ctx context.Context, base string) (map[string]json.Number, string, error) {
-	url := fmt.Sprintf("%s/latest/%s", strings.TrimRight(f.erAPIBase, "/"), base)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	reqURL := fmt.Sprintf("%s/latest/%s", strings.TrimRight(f.erAPIBase, "/"), url.PathEscape(base))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("User-Agent", "LazyFin/0.2")
+	req.Header.Set("User-Agent", "LazyFin")
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
@@ -229,7 +254,9 @@ func (f *Fetcher) fetchOpenERAPI(ctx context.Context, base string) (map[string]j
 		return nil, "", fmt.Errorf("er-api result=%s", body.Result)
 	}
 	dateStr := time.Now().Format("2006-01-02")
-	if t, err := time.Parse(time.RFC1123, body.TimeLastUpdate); err == nil {
+	if t, err := time.Parse(time.RFC1123Z, body.TimeLastUpdate); err == nil {
+		dateStr = t.Format("2006-01-02")
+	} else if t, err := time.Parse(time.RFC1123, body.TimeLastUpdate); err == nil {
 		dateStr = t.Format("2006-01-02")
 	}
 	return body.Rates, dateStr, nil

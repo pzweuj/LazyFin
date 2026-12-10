@@ -317,8 +317,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleLogout = async () => {
-    await api.logout();
-    onLoggedOut();
+    try {
+      await api.logout();
+    } catch {
+      // Even if session already expired on server, clear client auth state cleanly
+    } finally {
+      onLoggedOut();
+    }
   };
 
   const previewRole = (role: AgentRole) => {
@@ -360,6 +365,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     !isPromptEmpty && curForm.prompt_text.trim() !== curForm.default_prompt.trim();
   const hasEndpointWarning =
     curForm.endpoint.trim() !== '' && !/^https?:\/\//i.test(curForm.endpoint.trim());
+  const savedEndpoint = savedSnapshot?.roles[activeRole]?.endpoint || '';
+  const endpointHostChangedWithSavedKey =
+    curForm.has_saved_key &&
+    curForm.api_key.trim() === '' &&
+    savedEndpoint !== '' &&
+    curForm.endpoint.trim() !== '' &&
+    curForm.endpoint.trim().replace(/\/+$/, '').toLowerCase() !==
+      savedEndpoint.replace(/\/+$/, '').toLowerCase();
 
   return (
     <div className="modal-backdrop">
@@ -548,6 +561,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {hasEndpointWarning && (
                   <span className="muted" style={{ fontSize: 11.5, color: 'var(--tv-amber)' }}>
                     端点通常需要包含协议头，如 https://...
+                  </span>
+                )}
+                {endpointHostChangedWithSavedKey && (
+                  <span className="muted" style={{ fontSize: 11.5, color: 'var(--tv-amber)' }}>
+                    已变更端点地址：为防跨站点密钥泄露，保存后原 API Key 将自动清空，请填写新端点对应密钥。
                   </span>
                 )}
               </div>

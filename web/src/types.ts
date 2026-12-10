@@ -8,6 +8,7 @@ export interface AuthState {
 
 export type AgentRole = 'pro' | 'con' | 'decision';
 export type AgentAPIType = 'chat' | 'responses';
+export type ChatMode = 'team' | 'fast';
 
 export interface RoleLLMStatus {
   role: AgentRole;
@@ -207,6 +208,7 @@ export interface SavingsSummary {
 export interface YoYComparison {
   has_prior: boolean;
   prior_year?: number;
+  prior_report_currency?: string;
   prior_version_no?: number;
   prior_version_label?: string;
   prior_date_range?: string;
@@ -465,6 +467,7 @@ export interface PivotResult {
   show_row_totals: boolean;
   multi_year_split_applied?: boolean;
   no_cross_year_note?: string;
+  mixed_currency_note?: string;
   allocation_note?: string;
   columns: { key: string; label: string }[];
   rows: {
@@ -519,6 +522,8 @@ export interface ScenarioCalculation {
   stress_impact_minor: number;
   debt_principal_reduced: number;
   debt_note?: string;
+  cash_runway_months?: number;
+  warnings?: string[];
 }
 
 export interface PlanCalculation {
@@ -531,6 +536,7 @@ export interface PlanCalculation {
   total_liabilities_minor: number;
   ready: boolean;
   missing_fields?: string[];
+  warnings?: string[];
   effective_income_minor?: number;
   pre_allocation_cash_minor?: number;
   scenarios: ScenarioCalculation[];

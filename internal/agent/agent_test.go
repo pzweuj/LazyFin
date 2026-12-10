@@ -472,3 +472,155 @@ func TestChatPingDropsRejectedMaxTokensAndExtractsSSEOrStreamFallback(t *testing
 		t.Fatalf("expected direct SSE response without stream param to succeed, got: %+v", res)
 	}
 }
+
+func TestMergeTeamConfigFieldGranularityAndEndpointIsolation(t *testing.T) {
+	envCfg := TeamConfig{
+		Decision: AgentConfig{
+			Role:     store.AgentRoleDecision,
+			APIType:  store.APITypeChat,
+			Endpoint: "https://api.env-host.example/v1",
+			APIKey:   "sk-env-secret",
+			Model:    "env-model",
+		},
+		Timeout: 60 * 1e9,
+	}
+
+	// 1. DB only overrides SystemPrompt & Timeout -> env endpoint/key/model must stay intact
+	dbPromptOnly := TeamConfig{
+		Decision: AgentConfig{
+			Role:         store.AgentRoleDecision,
+			SystemPrompt: "自定义决策提示词",
+		},
+		Timeout: 90 * 1e9,
+	}
+	merged := MergeTeamConfig(envCfg, dbPromptOnly)
+	if merged.Decision.Endpoint != envCfg.Decision.Endpoint || merged.Decision.APIKey != envCfg.Decision.APIKey || merged.Decision.Model != envCfg.Decision.Model {
+		t.Fatalf("prompt-only DB override must preserve env endpoint/key/model, got %+v", merged.Decision)
+	}
+	if merged.Decision.SystemPrompt != "自定义决策提示词" || merged.Timeout != 90*1e9 {
+		t.Fatalf("expected custom prompt & timeout applied, got %+v timeout=%v", merged.Decision, merged.Timeout)
+	}
+
+	// 2. DB switches Decision to a different host without an API key -> env key must NOT leak!
+	dbNewHost := TeamConfig{
+		Decision: AgentConfig{
+			Role:     store.AgentRoleDecision,
+			APIType:  store.APITypeChat,
+			Endpoint: "https://api.other-host.example/v1",
+			Model:    "other-model",
+		},
+	}
+	mergedSwitched := MergeTeamConfig(envCfg, dbNewHost)
+	if mergedSwitched.Decision.APIKey != "" {
+		t.Fatalf("env APIKey must NEVER leak to a switched DB endpoint, got %q", mergedSwitched.Decision.APIKey)
+	}
+}
+
+func TestFastModeSkipsProAndCon(t *testing.T) {
+	var called []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		model, _ := body["model"].(string)
+		mu.Lock()
+		called = append(called, model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]string{
+					"content": `{"assistant_reply":"快速录入完成。","operations":[{"kind":"upsert_balance","display_name":"招行","category":"cash","amount":"50000","currency":"CNY","source_quote":"招行5万"}],"questions":[]}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewClient(TeamConfig{
+		Pro:      AgentConfig{Role: store.AgentRolePro, APIType: store.APITypeChat, Endpoint: srv.URL + "/v1", Model: "pro-m"},
+		Con:      AgentConfig{Role: store.AgentRoleCon, APIType: store.APITypeChat, Endpoint: srv.URL + "/v1", Model: "con-m"},
+		Decision: AgentConfig{Role: store.AgentRoleDecision, APIType: store.APITypeChat, Endpoint: srv.URL + "/v1", Model: "dec-m"},
+	})
+
+	var evRoles []string
+	prop, err := client.RunTeamTurnWithOptions(context.Background(), "招行5万", ExtractContext{
+		Year: 2026, VersionID: "v1", Revision: 1, ReportCurrency: "CNY", Today: "2026-12-10",
+	}, TurnOptions{FastMode: true}, func(ev TeamEvent) {
+		evRoles = append(evRoles, ev.Type+":"+ev.Role)
+	})
+	if err != nil {
+		t.Fatalf("fast mode failed: %v", err)
+	}
+	if len(called) != 1 || called[0] != "dec-m" {
+		t.Fatalf("expected only decision model called in fast mode, got %v", called)
+	}
+	if strings.Join(evRoles, ",") != "role_start:decision,role_message:decision" {
+		t.Fatalf("unexpected fast mode events: %v", evRoles)
+	}
+	if len(prop.Operations) != 1 || prop.Operations[0].Balance.AmountMinor != 50000*100 {
+		t.Fatalf("unexpected fast mode ops: %+v", prop.Operations)
+	}
+}
+
+func TestCandidateValidationSafetyRedactionAndBalancedJSON(t *testing.T) {
+	// 1. Balanced JSON extraction with trailing brace in prose
+	rawText := `说明如下：{"assistant_reply":"ok {1}","operations":[],"questions":[]} 以上是说明 {结束}`
+	extracted := extractJSONObject(rawText)
+	if extracted != `{"assistant_reply":"ok {1}","operations":[],"questions":[]}` {
+		t.Fatalf("extractJSONObject failed on trailing brace prose: %q", extracted)
+	}
+
+	// 2. Exact non-sk secret redaction
+	secret := "custom-gateway-token-xyz98765"
+	redacted := redactExactSecret("upstream failed with token "+secret+" on auth", secret)
+	if strings.Contains(redacted, secret) {
+		t.Fatalf("expected custom secret to be redacted, got %q", redacted)
+	}
+
+	// 3. No platform+category fuzzy overwrite, negative rejection, child FX warning, ambiguous delete guard
+	ectx := ExtractContext{
+		Year:           2026,
+		VersionID:      "v1",
+		Revision:       1,
+		ReportCurrency: "CNY",
+		Today:          "2026-12-10",
+		ExistingBalances: []CompactBalanceRef{
+			{ItemID: "b-us", AccountID: "acc-us", DisplayName: "盈透美股", Platform: "盈透", ItemType: "asset", Category: "stock"},
+			{ItemID: "b-cmb-1", AccountID: "acc-c1", DisplayName: "招行一卡通", Platform: "招行", ItemType: "asset", Category: "cash"},
+			{ItemID: "b-cmb-2", AccountID: "acc-c2", DisplayName: "招行信用卡", Platform: "招行", ItemType: "liability", Category: "debt"},
+		},
+	}
+
+	rawJSON := `{
+		"assistant_reply": "测试",
+		"operations": [
+			{"kind": "upsert_balance", "display_name": "盈透港股", "platform": "盈透", "item_type": "asset", "category": "stock", "amount": "10000", "currency": "HKD", "source_quote": "盈透港股1万港币"},
+			{"kind": "upsert_balance", "display_name": "负值测试", "item_type": "asset", "category": "cash", "amount": "-500", "currency": "CNY", "source_quote": "负500"},
+			{
+				"kind": "upsert_balance", "display_name": "多币种账户", "platform": "汇丰", "item_type": "asset", "category": "other_asset", "amount": "10000", "currency": "CNY",
+				"children": [{"display_name": "欧元子户", "item_type": "asset", "category": "cash", "amount": "1000", "currency": "EUR"}]
+			},
+			{"kind": "delete_balance", "display_name": "招行", "source_quote": "招行删掉"}
+		],
+		"questions": []
+	}`
+	prop, err := ValidateAndBuildProposal(rawJSON, ectx)
+	if err != nil {
+		t.Fatalf("ValidateAndBuildProposal failed: %v", err)
+	}
+	if len(prop.Operations) != 2 {
+		t.Fatalf("expected exactly 2 valid ops (sibling HKD + parent/child), got %d: %+v warnings=%v", len(prop.Operations), prop.Operations, prop.Warnings)
+	}
+	hkOp := prop.Operations[0]
+	if hkOp.Balance.ItemID != "" || hkOp.Balance.AccountID != "" {
+		t.Fatalf("sibling account on same platform+category must NOT hijack existing item_id/account_id: %+v", hkOp.Balance)
+	}
+	joinedWarn := strings.Join(prop.Warnings, " | ")
+	if !strings.Contains(joinedWarn, "HKD") || !strings.Contains(joinedWarn, "EUR") {
+		t.Fatalf("expected warnings to report both HKD and child EUR missing FX, got: %s", joinedWarn)
+	}
+	if !strings.Contains(joinedWarn, "负数") || !strings.Contains(joinedWarn, "删除") {
+		t.Fatalf("expected warnings for negative amount and ambiguous delete, got: %s", joinedWarn)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"lazyfin/internal/review"
@@ -410,6 +411,9 @@ func (s *Store) GetYearDetail(ctx context.Context, year int, versionID string) (
 	ds, err := s.loadDatasetLocked(ctx, archive, targetVerID)
 	if err != nil {
 		return YearDetailResponse{}, err
+	}
+	if ds.Version.Year != year {
+		return YearDetailResponse{}, ErrNotFound
 	}
 	versions, err := s.listVersionsLocked(ctx, year)
 	if err != nil {
@@ -927,7 +931,7 @@ func (s *Store) UpsertBalanceItem(ctx context.Context, year int, in BalanceUpser
 	in.ID = forkMaps.remapBalanceID(in.ID)
 	in.ParentItemID = forkMaps.remapBalanceIDPtr(in.ParentItemID)
 	now := s.nowISO()
-	if _, err := upsertBalanceItemTx(ctx, tx, ver.ID, in, now); err != nil {
+	if _, err := upsertBalanceItemTx(ctx, tx, ver.ID, in, now, s.todayDate()); err != nil {
 		_ = tx.Rollback()
 		s.mu.Unlock()
 		return YearDetailResponse{}, err
@@ -945,10 +949,13 @@ func (s *Store) UpsertBalanceItem(ctx context.Context, year int, in BalanceUpser
 	return s.GetYearDetail(ctx, year, "")
 }
 
-func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in BalanceUpsertInput, now string) (string, error) {
+func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in BalanceUpsertInput, now, today string) (string, error) {
 	displayName := strings.TrimSpace(in.DisplayName)
 	if displayName == "" {
 		return "", fmt.Errorf("%w: display_name is required", ErrInvalidOperation)
+	}
+	if in.AmountMinor < 0 {
+		return "", fmt.Errorf("%w: 资产或负债余额不能为负数（负债请直接填正数本金）", ErrInvalidOperation)
 	}
 	platform := strings.TrimSpace(in.Platform)
 	itemType := in.ItemType
@@ -969,7 +976,10 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 	curr := review.NormalizeCurrency(in.Currency)
 	valDate := strings.TrimSpace(in.ValuationDate)
 	if valDate == "" {
-		valDate = todayDate()
+		valDate = today
+		if valDate == "" {
+			valDate = todayDate()
+		}
 	}
 	srcType := in.SourceType
 	if srcType == "" {
@@ -981,6 +991,30 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 	}
 	market := strings.TrimSpace(in.Market)
 
+	var parentVal any = nil
+	var parentIDStr string
+	var parentAccFromDB string
+	if in.ParentItemID != nil && strings.TrimSpace(*in.ParentItemID) != "" {
+		parentIDStr = strings.TrimSpace(*in.ParentItemID)
+		var parentGrand sql.NullString
+		var parentType string
+		if err := tx.QueryRowContext(ctx, `
+			SELECT account_id, parent_item_id, item_type FROM balance_items WHERE id = ? AND version_id = ?
+		`, parentIDStr, versionID).Scan(&parentAccFromDB, &parentGrand, &parentType); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", fmt.Errorf("%w: 指定的父项不存在或不属于当前版本", ErrInvalidOperation)
+			}
+			return "", err
+		}
+		if parentGrand.Valid && strings.TrimSpace(parentGrand.String) != "" {
+			return "", fmt.Errorf("%w: 资产拆分仅支持两层父子结构", ErrInvalidOperation)
+		}
+		if parentType != itemType {
+			return "", fmt.Errorf("%w: 子项与父项的资产/负债类型必须一致", ErrInvalidOperation)
+		}
+		parentVal = parentIDStr
+	}
+
 	// Resolve or create stable AccountID
 	accID := strings.TrimSpace(in.AccountID)
 	if accID == "" && in.ID != "" {
@@ -990,13 +1024,10 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 			accID = existingAcc
 		}
 	}
-	if accID == "" && in.ParentItemID != nil && strings.TrimSpace(*in.ParentItemID) != "" {
+	if accID == "" && parentAccFromDB != "" {
 		// Child breakdown items inherit parent's stable AccountID so manual splits match AI splits
 		// and preserve cross-year YoY account identity.
-		var parentAcc string
-		if err := tx.QueryRowContext(ctx, `SELECT account_id FROM balance_items WHERE id = ? AND version_id = ?`, strings.TrimSpace(*in.ParentItemID), versionID).Scan(&parentAcc); err == nil && parentAcc != "" {
-			accID = parentAcc
-		}
+		accID = parentAccFromDB
 	}
 	if accID == "" {
 		// Try matching existing account by (display_name, platform) case-insensitively
@@ -1027,19 +1058,12 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 			`, accID, displayName, platform, cat, market, curr, now, now); err != nil {
 				return "", err
 			}
-		} else if in.ParentItemID == nil || *in.ParentItemID == "" {
+		} else if parentIDStr == "" {
 			_, _ = tx.ExecContext(ctx, `
 				UPDATE accounts SET display_name = ?, platform = ?, category = ?, market = ?, default_currency = ?, updated_at = ?
 				WHERE id = ?
 			`, displayName, platform, cat, market, curr, now, accID)
 		}
-	}
-
-	var parentVal any = nil
-	var parentIDStr string
-	if in.ParentItemID != nil && strings.TrimSpace(*in.ParentItemID) != "" {
-		parentIDStr = strings.TrimSpace(*in.ParentItemID)
-		parentVal = parentIDStr
 	}
 
 	// If no explicit item ID provided, check if an item for this account already exists in this version
@@ -1063,6 +1087,17 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 		}
 		if qErr == nil && existingID != "" {
 			itemID = existingID
+		}
+	}
+	if itemID != "" && parentIDStr != "" && itemID == parentIDStr {
+		return "", fmt.Errorf("%w: 余额项不能以自身作为父项", ErrInvalidOperation)
+	}
+
+	var oldParentID string
+	if itemID != "" {
+		var prevParent sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT parent_item_id FROM balance_items WHERE id = ? AND version_id = ?`, itemID, versionID).Scan(&prevParent); err == nil && prevParent.Valid {
+			oldParentID = strings.TrimSpace(prevParent.String)
 		}
 	}
 
@@ -1104,6 +1139,12 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 		}
 	}
 
+	// Reconcile old parent if parent link changed
+	if oldParentID != "" && oldParentID != parentIDStr {
+		if err := reconcileParentTx(ctx, tx, versionID, oldParentID, now); err != nil {
+			return "", err
+		}
+	}
 	// Reconcile parent-child remainder if this item is a child OR is a parent with children
 	if parentIDStr != "" {
 		if err := reconcileParentTx(ctx, tx, versionID, parentIDStr, now); err != nil {
@@ -1145,7 +1186,7 @@ func reconcileParentTx(ctx context.Context, tx *sql.Tx, versionID, parentID, now
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, amount_minor, currency, source_type
+		SELECT id, amount_minor, currency, source_type, include_in_total, item_type
 		FROM balance_items
 		WHERE version_id = ? AND parent_item_id = ?
 	`, versionID, parentID)
@@ -1159,9 +1200,10 @@ func reconcileParentTx(ctx context.Context, tx *sql.Tx, versionID, parentID, now
 	sameCurrency := true
 	var remainderID string
 	for rows.Next() {
-		var cid, ccurr, csrc string
+		var cid, ccurr, csrc, ctype string
 		var camt int64
-		if err := rows.Scan(&cid, &camt, &ccurr, &csrc); err != nil {
+		var cinc int
+		if err := rows.Scan(&cid, &camt, &ccurr, &csrc, &cinc, &ctype); err != nil {
 			return err
 		}
 		if csrc == review.SourceDerivedRemainder {
@@ -1169,6 +1211,9 @@ func reconcileParentTx(ctx context.Context, tx *sql.Tx, versionID, parentID, now
 			continue
 		}
 		explicitCount++
+		if cinc == 0 || ctype != parent.ItemType {
+			continue
+		}
 		if review.NormalizeCurrency(ccurr) != review.NormalizeCurrency(parent.Currency) {
 			sameCurrency = false
 		}
@@ -1208,23 +1253,33 @@ func reconcileParentTx(ctx context.Context, tx *sql.Tx, versionID, parentID, now
 	if rem > 0 {
 		remName := parent.DisplayName + " · 未分类余项"
 		quote := fmt.Sprintf("总额 %s 扣除已拆分分项后的未分类余项，可后续补充明细", review.FormatMinorPlain(parent.AmountMinor, parent.Currency))
+		var remConf any = nil
+		if pConf.Valid && strings.TrimSpace(pConf.String) != "" {
+			remConf = pConf.String
+		} else if !pCarried.Valid {
+			remConf = now
+		}
+		var remCarried any = nil
+		if pCarried.Valid {
+			remCarried = pCarried.Int64
+		}
 		if remainderID == "" {
 			_, err := tx.ExecContext(ctx, `
 				INSERT INTO balance_items(
 					id, version_id, account_id, parent_item_id, display_name, platform, item_type, category, market,
 					amount_minor, currency, valuation_date, confirmed_at, carried_from_year, is_estimated,
 					include_in_total, is_unclassified, source_type, source_quote, sort_order, created_at, updated_at
-				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, 1, ?, ?, 999, ?, ?)
+				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, 999, ?, ?)
 			`, newID(), versionID, parent.AccountID, parentID, remName, parent.Platform, parent.ItemType,
 				review.CatUnclassified, parent.Market, rem, parent.Currency, parent.ValuationDate,
-				now, pEst, review.SourceDerivedRemainder, quote, now, now)
+				remConf, remCarried, pEst, review.SourceDerivedRemainder, quote, now, now)
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE balance_items
-			SET display_name = ?, amount_minor = ?, currency = ?, valuation_date = ?, source_quote = ?, updated_at = ?
+			SET display_name = ?, amount_minor = ?, currency = ?, valuation_date = ?, confirmed_at = ?, carried_from_year = ?, source_quote = ?, updated_at = ?
 			WHERE id = ?
-		`, remName, rem, parent.Currency, parent.ValuationDate, quote, now, remainderID)
+		`, remName, rem, parent.Currency, parent.ValuationDate, remConf, remCarried, quote, now, remainderID)
 		return err
 	}
 
@@ -1266,7 +1321,7 @@ func (s *Store) DeleteBalanceItem(ctx context.Context, year int, itemID string) 
 		s.mu.Unlock()
 		return YearDetailResponse{}, err
 	}
-	now := nowISO()
+	now := s.nowISO()
 	if parentID.Valid && parentID.String != "" {
 		if err := reconcileParentTx(ctx, tx, ver.ID, parentID.String, now); err != nil {
 			_ = tx.Rollback()
@@ -1405,18 +1460,45 @@ func upsertCashflowItemTx(ctx context.Context, tx *sql.Tx, versionID string, in 
 	}
 	curr := review.NormalizeCurrency(in.Currency)
 	amount := in.AmountMinor
+	if amount < 0 {
+		return "", fmt.Errorf("%w: 收支金额不能为负数", ErrInvalidOperation)
+	}
 	var monthly any = nil
 	var months any = nil
-	if in.MonthlyAmountMinor != nil && in.MonthsCovered != nil && *in.MonthsCovered > 0 {
+	if in.MonthlyAmountMinor != nil && in.MonthsCovered != nil {
+		if *in.MonthlyAmountMinor < 0 {
+			return "", fmt.Errorf("%w: 月度金额不能为负数", ErrInvalidOperation)
+		}
+		if *in.MonthsCovered < 1 || *in.MonthsCovered > 24 {
+			return "", fmt.Errorf("%w: 覆盖月数需在 1-24 之间", ErrInvalidOperation)
+		}
+		mc := int64(*in.MonthsCovered)
+		if mc > 0 && *in.MonthlyAmountMinor > math.MaxInt64/mc {
+			return "", fmt.Errorf("%w: 年化金额超出计算范围", ErrInvalidOperation)
+		}
 		monthly = *in.MonthlyAmountMinor
 		months = *in.MonthsCovered
-		amount = (*in.MonthlyAmountMinor) * int64(*in.MonthsCovered)
+		amount = (*in.MonthlyAmountMinor) * mc
 	}
 
 	var parentVal any = nil
+	var parentIDStr string
 	include := true
 	if in.ParentItemID != nil && strings.TrimSpace(*in.ParentItemID) != "" {
-		parentVal = strings.TrimSpace(*in.ParentItemID)
+		parentIDStr = strings.TrimSpace(*in.ParentItemID)
+		var parentGrand sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT parent_item_id FROM cashflow_items WHERE id = ? AND version_id = ?
+		`, parentIDStr, versionID).Scan(&parentGrand); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", fmt.Errorf("%w: 指定的父级收支项不存在或不属于当前版本", ErrInvalidOperation)
+			}
+			return "", err
+		}
+		if parentGrand.Valid && strings.TrimSpace(parentGrand.String) != "" {
+			return "", fmt.Errorf("%w: 收支其中项仅支持两层结构", ErrInvalidOperation)
+		}
+		parentVal = parentIDStr
 		// Sub-items ("其中项", e.g., insurance already inside total living expense) default to include_in_total = false!
 		include = false
 	}
@@ -1439,6 +1521,9 @@ func upsertCashflowItemTx(ctx context.Context, tx *sql.Tx, versionID string, in 
 		`, versionID, dir, name).Scan(&existingID); err == nil {
 			itemID = existingID
 		}
+	}
+	if itemID != "" && parentIDStr != "" && itemID == parentIDStr {
+		return "", fmt.Errorf("%w: 收支项不能以自身作为父项", ErrInvalidOperation)
 	}
 
 	if itemID == "" {
@@ -1495,7 +1580,7 @@ func (s *Store) DeleteCashflowItem(ctx context.Context, year int, itemID string)
 		s.mu.Unlock()
 		return YearDetailResponse{}, ErrNotFound
 	}
-	now := nowISO()
+	now := s.nowISO()
 	if err := bumpVersionRevisionTx(ctx, tx, ver.ID, now); err != nil {
 		_ = tx.Rollback()
 		s.mu.Unlock()
@@ -1509,8 +1594,142 @@ func (s *Store) DeleteCashflowItem(ctx context.Context, year int, itemID string)
 	return s.GetYearDetail(ctx, year, "")
 }
 
+// CopyPriorRecurringCashflows copies recurring cashflows (excluding one-off travel expenses)
+// from the nearest prior year into the current year's editable draft as estimated reference items.
+func (s *Store) CopyPriorRecurringCashflows(ctx context.Context, year int) (YearDetailResponse, int, error) {
+	s.mu.Lock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		s.mu.Unlock()
+		return YearDetailResponse{}, 0, err
+	}
+
+	var priorYear int
+	var priorCurVer string
+	var priorArchVer sql.NullString
+	err = tx.QueryRowContext(ctx, `
+		SELECT year, current_version_id, latest_archived_version_id
+		FROM annual_archives
+		WHERE year < ?
+		ORDER BY year DESC
+		LIMIT 1
+	`, year).Scan(&priorYear, &priorCurVer, &priorArchVer)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		if errors.Is(err, sql.ErrNoRows) {
+			return YearDetailResponse{}, 0, fmt.Errorf("%w: 没有可参考的上年档案", ErrInvalidOperation)
+		}
+		return YearDetailResponse{}, 0, err
+	}
+	srcVerID := priorCurVer
+	if priorArchVer.Valid && priorArchVer.String != "" {
+		srcVerID = priorArchVer.String
+	}
+
+	priorCFs, err := listCashflowsTx(ctx, tx, srcVerID)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, 0, err
+	}
+
+	ver, _, err := s.ensureEditableDraftTx(ctx, tx, year)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, 0, err
+	}
+
+	existingCFs, err := listCashflowsTx(ctx, tx, ver.ID)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, 0, err
+	}
+	existingKeys := make(map[string]bool, len(existingCFs))
+	for _, c := range existingCFs {
+		existingKeys[c.Direction+"|"+strings.ToLower(strings.TrimSpace(c.Name))] = true
+	}
+
+	now := s.nowISO()
+	copied := 0
+	idMap := make(map[string]string)
+
+	for pass := 0; pass < 2; pass++ {
+		for _, cf := range priorCFs {
+			if cf.Category == "travel" {
+				continue // Skip one-off travel/big purchases
+			}
+			isChild := cf.ParentItemID != nil && *cf.ParentItemID != ""
+			if (pass == 0 && isChild) || (pass == 1 && !isChild) {
+				continue
+			}
+			key := cf.Direction + "|" + strings.ToLower(strings.TrimSpace(cf.Name))
+			if existingKeys[key] {
+				continue
+			}
+			var parentRef *string
+			if isChild {
+				if mp, ok := idMap[*cf.ParentItemID]; ok {
+					parentRef = &mp
+				} else {
+					continue
+				}
+			}
+			inc := cf.IncludeInTotal
+			quote := fmt.Sprintf("参考 %d 年固定收支带入，请按今年实际微调", priorYear)
+			newCFID, err := upsertCashflowItemTx(ctx, tx, ver.ID, CashflowUpsertInput{
+				Direction:          cf.Direction,
+				Category:           cf.Category,
+				Name:               cf.Name,
+				ParentItemID:       parentRef,
+				MonthlyAmountMinor: cf.MonthlyAmountMinor,
+				MonthsCovered:      cf.MonthsCovered,
+				AmountMinor:        cf.AmountMinor,
+				Currency:           cf.Currency,
+				IsEstimated:        true,
+				IncludeInTotal:     &inc,
+				SourceType:         review.SourceCarryOver,
+				SourceQuote:        quote,
+			}, now)
+			if err != nil {
+				_ = tx.Rollback()
+				s.mu.Unlock()
+				return YearDetailResponse{}, 0, err
+			}
+			idMap[cf.ID] = newCFID
+			existingKeys[key] = true
+			copied++
+		}
+	}
+
+	if copied > 0 {
+		if err := bumpVersionRevisionTx(ctx, tx, ver.ID, now); err != nil {
+			_ = tx.Rollback()
+			s.mu.Unlock()
+			return YearDetailResponse{}, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
+		return YearDetailResponse{}, 0, err
+	}
+	s.mu.Unlock()
+	det, err := s.GetYearDetail(ctx, year, "")
+	return det, copied, err
+}
+
 // UpsertFXRate sets or updates an exchange rate on the year's editable draft.
 func (s *Store) UpsertFXRate(ctx context.Context, year int, in FXRateInput) (YearDetailResponse, error) {
+	return s.UpsertFXRates(ctx, year, []FXRateInput{in})
+}
+
+// UpsertFXRates atomically sets or updates one or more exchange rates on the year's editable draft.
+func (s *Store) UpsertFXRates(ctx context.Context, year int, rates []FXRateInput) (YearDetailResponse, error) {
+	if len(rates) == 0 {
+		return s.GetYearDetail(ctx, year, "")
+	}
 	s.mu.Lock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1523,12 +1742,15 @@ func (s *Store) UpsertFXRate(ctx context.Context, year int, in FXRateInput) (Yea
 		s.mu.Unlock()
 		return YearDetailResponse{}, err
 	}
-	if err := upsertFXRateTx(ctx, tx, ver, in); err != nil {
-		_ = tx.Rollback()
-		s.mu.Unlock()
-		return YearDetailResponse{}, err
+	today := s.todayDate()
+	for _, in := range rates {
+		if err := upsertFXRateTx(ctx, tx, ver, in, today); err != nil {
+			_ = tx.Rollback()
+			s.mu.Unlock()
+			return YearDetailResponse{}, err
+		}
 	}
-	now := nowISO()
+	now := s.nowISO()
 	if err := bumpVersionRevisionTx(ctx, tx, ver.ID, now); err != nil {
 		_ = tx.Rollback()
 		s.mu.Unlock()
@@ -1542,7 +1764,7 @@ func (s *Store) UpsertFXRate(ctx context.Context, year int, in FXRateInput) (Yea
 	return s.GetYearDetail(ctx, year, "")
 }
 
-func upsertFXRateTx(ctx context.Context, tx *sql.Tx, ver review.ArchiveVersion, in FXRateInput) error {
+func upsertFXRateTx(ctx context.Context, tx *sql.Tx, ver review.ArchiveVersion, in FXRateInput, today string) error {
 	from := review.NormalizeCurrency(in.FromCurrency)
 	to := in.ToCurrency
 	if strings.TrimSpace(to) == "" {
@@ -1557,7 +1779,10 @@ func upsertFXRateTx(ctx context.Context, tx *sql.Tx, ver review.ArchiveVersion, 
 	}
 	rateDate := strings.TrimSpace(in.RateDate)
 	if rateDate == "" {
-		rateDate = todayDate()
+		rateDate = today
+		if rateDate == "" {
+			rateDate = todayDate()
+		}
 	}
 	src := strings.TrimSpace(in.Source)
 	if src == "" {
@@ -1588,13 +1813,14 @@ func (s *Store) DeleteFXRate(ctx context.Context, year int, fromCurr string) (Ye
 		return YearDetailResponse{}, err
 	}
 	from := review.NormalizeCurrency(fromCurr)
-	_, err = tx.ExecContext(ctx, `DELETE FROM fx_rates WHERE version_id = ? AND from_currency = ?`, ver.ID, from)
+	to := review.NormalizeCurrency(ver.ReportCurrency)
+	_, err = tx.ExecContext(ctx, `DELETE FROM fx_rates WHERE version_id = ? AND from_currency = ? AND to_currency = ?`, ver.ID, from, to)
 	if err != nil {
 		_ = tx.Rollback()
 		s.mu.Unlock()
 		return YearDetailResponse{}, err
 	}
-	now := nowISO()
+	now := s.nowISO()
 	if err := bumpVersionRevisionTx(ctx, tx, ver.ID, now); err != nil {
 		_ = tx.Rollback()
 		s.mu.Unlock()
@@ -1728,8 +1954,23 @@ func (s *Store) UpdateYearReportCurrency(ctx context.Context, year int, reportCu
 		s.mu.Unlock()
 		return YearDetailResponse{}, err
 	}
-	// Keep unsaved next-year plan aligned with updated report currency
-	_, _ = tx.ExecContext(ctx, `UPDATE next_year_plans SET report_currency = ?, updated_at = ? WHERE base_year = ? AND saved_at IS NULL`, curr, now, year)
+	// If currency actually changed, reset unsaved next-year plan numeric values & scenarios
+	// so old currency minor units are never re-labeled under the new currency!
+	if curr != review.NormalizeCurrency(ver.ReportCurrency) {
+		var unsavedPlanID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM next_year_plans WHERE base_year = ? AND saved_at IS NULL`, year).Scan(&unsavedPlanID); err == nil && unsavedPlanID != "" {
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE next_year_plans
+				SET report_currency = ?, opening_cash_minor = 0, opening_cash_overridden = 0,
+				    expected_income_minor = NULL, living_and_insurance_minor = NULL,
+				    regular_debt_service_minor = 0, one_off_expense_minor = 0, income_stress_drop_minor = 0,
+				    selected_scenario_id = NULL, updated_at = ?
+				WHERE id = ?
+			`, curr, now, unsavedPlanID)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM plan_scenarios WHERE plan_id = ?`, unsavedPlanID)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?`, planCustomizedKey(year))
+		}
+	}
 	if err := bumpVersionRevisionTx(ctx, tx, ver.ID, now); err != nil {
 		_ = tx.Rollback()
 		s.mu.Unlock()
@@ -1775,12 +2016,27 @@ func (s *Store) DiscardDraftVersion(ctx context.Context, year int) (YearDetailRe
 		s.mu.Unlock()
 		return YearDetailResponse{}, err
 	}
-	now := nowISO()
+	now := s.nowISO()
 	// Re-point any plan referencing the discarded draft back to the archived version first (FK constraint)
 	if _, err := tx.ExecContext(ctx, `UPDATE next_year_plans SET base_version_id = ?, updated_at = ? WHERE base_version_id = ?`, fallbackVerID, now, ver.ID); err != nil {
 		_ = tx.Rollback()
 		s.mu.Unlock()
 		return YearDetailResponse{}, err
+	}
+	if review.NormalizeCurrency(fallbackVer.ReportCurrency) != review.NormalizeCurrency(ver.ReportCurrency) {
+		var unsavedPlanID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM next_year_plans WHERE base_year = ? AND saved_at IS NULL`, year).Scan(&unsavedPlanID); err == nil && unsavedPlanID != "" {
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE next_year_plans
+				SET report_currency = ?, opening_cash_minor = 0, opening_cash_overridden = 0,
+				    expected_income_minor = NULL, living_and_insurance_minor = NULL,
+				    regular_debt_service_minor = 0, one_off_expense_minor = 0, income_stress_drop_minor = 0,
+				    selected_scenario_id = NULL, updated_at = ?
+				WHERE id = ?
+			`, fallbackVer.ReportCurrency, now, unsavedPlanID)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM plan_scenarios WHERE plan_id = ?`, unsavedPlanID)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?`, planCustomizedKey(year))
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE annual_archives SET current_version_id = ?, report_currency = ?, status = 'archived', updated_at = ? WHERE year = ?`,
 		fallbackVerID, fallbackVer.ReportCurrency, now, year); err != nil {
@@ -1818,6 +2074,7 @@ func (s *Store) DeleteYearArchive(ctx context.Context, year int) error {
 		_ = tx.Rollback()
 		return err
 	}
+	_, _ = tx.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?`, planCustomizedKey(year))
 	if _, err := tx.ExecContext(ctx, `DELETE FROM chat_turns WHERE year = ?`, year); err != nil {
 		_ = tx.Rollback()
 		return err

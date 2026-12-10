@@ -12,6 +12,7 @@ RUN npm run build
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
 ARG TARGETOS=linux
 ARG TARGETARCH
+ARG APP_VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -19,7 +20,7 @@ COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY --from=web-builder /src/web/dist/ ./cmd/lazyfin/webdist/
 RUN mkdir -p /data && \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/lazyfin ./cmd/lazyfin
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X lazyfin/internal/httpapi.AppVersion=${APP_VERSION}" -o /out/lazyfin ./cmd/lazyfin
 
 # Stage 3: Minimal non-root runtime with CA certificates
 FROM gcr.io/distroless/static-debian12:nonroot

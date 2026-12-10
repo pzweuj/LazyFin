@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import type {
   AgentRole,
   CandidateOperation,
+  ChatMode,
   ChatTurn,
   DraftProposal,
   LLMStatus,
@@ -12,7 +13,7 @@ import type {
 import {
   ASSET_CATEGORIES,
   CASHFLOW_CATEGORIES,
-  CURRENCY_OPTIONS,
+  buildCurrencyOptions,
   formatRateMicro,
   inputStringToMinor,
   makeIdempotencyKey,
@@ -57,8 +58,10 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
 }) => {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
+  const [chatMode, setChatMode] = useState<ChatMode>('team');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [conflictStale, setConflictStale] = useState(false);
 
   // Live streaming turn-by-turn state
   const [pendingUserMsg, setPendingUserMsg] = useState<string>('');
@@ -85,6 +88,16 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
   const [dismissedQuestions, setDismissedQuestions] = useState<Set<string>>(new Set());
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const lastAttemptRef = useRef<{ text: string; mode: ChatMode } | null>(null);
+
+  const isViewingOldVersion = detail.version.id !== detail.archive.current_version_id;
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const scrollToBottom = () => {
     requestAnimationFrame(() => {
@@ -152,34 +165,55 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
 
   const needsCloudDisclosure = llm.configured && llm.is_cloud && !cloudConsentAck;
 
-  const handleSend = async (overrideMsg?: string) => {
+  const handleStopStream = () => {
+    abortRef.current?.abort();
+  };
+
+  const handleSend = async (overrideMsg?: string, modeOverride?: ChatMode) => {
     const text = (overrideMsg ?? input).trim();
     if (!text || loading) return;
+    const effectiveMode: ChatMode = modeOverride ?? chatMode;
+    lastAttemptRef.current = { text, mode: effectiveMode };
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setErrorMsg('');
+    setConflictStale(false);
     setPendingUserMsg(text);
     setLiveMessages([]);
     setLiveDebateOpen(true);
-    setSpeakingRole({ role: 'pro', name: '正方 · 进取视角' });
+    setSpeakingRole(
+      effectiveMode === 'fast'
+        ? { role: 'decision', name: '决策 · 首席决策官' }
+        : { role: 'pro', name: '正方 · 进取视角' }
+    );
     scrollToBottom();
 
     try {
-      const res = await api.streamChat(year, text, {
-        onRoleStart: (ev) => {
-          if (ev.role) {
-            setSpeakingRole({
-              role: ev.role,
-              name: ev.name || ev.role,
-              model: ev.model,
-            });
+      const res = await api.streamChat(
+        year,
+        text,
+        {
+          onRoleStart: (ev) => {
+            if (ev.role) {
+              setSpeakingRole({
+                role: ev.role,
+                name: ev.name || ev.role,
+                model: ev.model,
+              });
+              scrollToBottom();
+            }
+          },
+          onRoleMessage: (msg) => {
+            setLiveMessages((prev) => [...prev, msg]);
             scrollToBottom();
-          }
+          },
         },
-        onRoleMessage: (msg) => {
-          setLiveMessages((prev) => [...prev, msg]);
-          scrollToBottom();
-        },
-      });
+        { mode: effectiveMode, signal: controller.signal }
+      );
 
       setTurns((prev) => [...prev, res.turn]);
       setExpandedDebates((prev) => ({ ...prev, [res.turn.id]: true }));
@@ -200,12 +234,111 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
       }
       scrollToBottom();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '团队讨论失败，输入已保留');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setErrorMsg('已停止本轮生成，输入内容已保留。');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : '团队讨论失败，输入已保留');
+      }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setLoading(false);
       setPendingUserMsg('');
       setSpeakingRole(null);
       setLiveMessages([]);
+    }
+  };
+
+  const invalidDraftKeys = React.useMemo(() => {
+    const bad = new Set<string>();
+    if (!activeProposal) return bad;
+    for (const op of activeProposal.proposal.operations) {
+      if (!op.selected) continue;
+      if (op.kind === 'upsert_balance' && op.balance) {
+        const m = inputStringToMinor(numDrafts[op.op_id] ?? '', op.balance.currency);
+        if (m === null || m < 0) bad.add(op.op_id);
+        op.balance.children?.forEach((ch, idx) => {
+          const chKey = `${op.op_id}:ch:${idx}`;
+          const cm = inputStringToMinor(numDrafts[chKey] ?? '', ch.currency);
+          if (cm === null || cm < 0) bad.add(chKey);
+        });
+      } else if (op.kind === 'set_savings' && op.savings) {
+        const curr = op.savings.currency || detail.version.report_currency;
+        const m = inputStringToMinor(numDrafts[op.op_id] ?? '', curr);
+        if (m === null) bad.add(op.op_id);
+      } else if (op.kind === 'upsert_cashflow' && op.cashflow) {
+        const m = inputStringToMinor(numDrafts[op.op_id] ?? '', op.cashflow.currency);
+        if (m === null || m < 0) bad.add(op.op_id);
+      } else if (op.kind === 'upsert_fx_rate' && op.fx_rate) {
+        const raw = (numDrafts[op.op_id] ?? '').replace(/,/g, '').trim();
+        const num = Number(raw);
+        if (!raw || !Number.isFinite(num) || num <= 0) bad.add(op.op_id);
+      }
+    }
+    return bad;
+  }, [activeProposal, numDrafts, detail.version.report_currency]);
+
+  const handleConfirm = async (rebaseToLatest = false) => {
+    if (!activeProposal || isViewingOldVersion) return;
+    if (invalidDraftKeys.size > 0) {
+      setErrorMsg('请先修正标红的无效或负数金额后再确认写入');
+      return;
+    }
+    const selectedOps = activeProposal.proposal.operations.filter((o) => o.selected);
+    if (selectedOps.length === 0) return;
+
+    const useVersionID = rebaseToLatest
+      ? detail.version.id
+      : activeProposal.proposal.version_id || detail.version.id;
+    const useRevision = rebaseToLatest
+      ? detail.version.revision
+      : activeProposal.proposal.expected_revision || detail.version.revision;
+    const useIdemKey = rebaseToLatest ? makeIdempotencyKey() : activeProposal.idempotencyKey;
+
+    setConfirming(true);
+    setErrorMsg('');
+    setConflictStale(false);
+    try {
+      const res = await api.confirmProposal(year, {
+        version_id: useVersionID,
+        expected_revision: useRevision,
+        idempotency_key: useIdemKey,
+        turn_id: activeProposal.turnId,
+        operations: selectedOps,
+      });
+      setTurns((prev) =>
+        prev.map((t) => (t.id === activeProposal.turnId ? { ...t, status: 'confirmed' } : t))
+      );
+      setActiveProposal(null);
+      setNumDrafts({});
+      onApplied(res.detail, res.applied_count);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '确认提交失败，可重试';
+      setErrorMsg(msg);
+      if (msg.includes('已被其他编辑更新') || msg.includes('conflict')) {
+        setConflictStale(true);
+      }
+    } finally {
+      setConfirming(false);
+    }
+  };
+
+  const handleDismiss = async () => {
+    if (!activeProposal) return;
+    setDismissing(true);
+    try {
+      await api.dismissChatTurn(year, activeProposal.turnId);
+      setTurns((prev) =>
+        prev.map((t) => (t.id === activeProposal.turnId ? { ...t, status: 'dismissed' } : t))
+      );
+      setActiveProposal(null);
+      setNumDrafts({});
+      setConflictStale(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '放弃草稿失败');
+    } finally {
+      setDismissing(false);
     }
   };
 
@@ -220,51 +353,6 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
         },
       };
     });
-  };
-
-  const handleDismiss = async () => {
-    if (!activeProposal) return;
-    setDismissing(true);
-    try {
-      await api.dismissChatTurn(year, activeProposal.turnId);
-      setTurns((prev) =>
-        prev.map((t) => (t.id === activeProposal.turnId ? { ...t, status: 'dismissed' } : t))
-      );
-      setActiveProposal(null);
-      setNumDrafts({});
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '放弃草稿失败');
-    } finally {
-      setDismissing(false);
-    }
-  };
-
-  const handleConfirm = async () => {
-    if (!activeProposal) return;
-    const selectedOps = activeProposal.proposal.operations.filter((o) => o.selected);
-    if (selectedOps.length === 0) return;
-
-    setConfirming(true);
-    setErrorMsg('');
-    try {
-      const res = await api.confirmProposal(year, {
-        version_id: detail.version.id,
-        expected_revision: detail.version.revision,
-        idempotency_key: activeProposal.idempotencyKey,
-        turn_id: activeProposal.turnId,
-        operations: selectedOps,
-      });
-      setTurns((prev) =>
-        prev.map((t) => (t.id === activeProposal.turnId ? { ...t, status: 'confirmed' } : t))
-      );
-      setActiveProposal(null);
-      setNumDrafts({});
-      onApplied(res.detail, res.applied_count);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '确认提交失败，可重试');
-    } finally {
-      setConfirming(false);
-    }
   };
 
   const renderRoleCard = (msg: RoleMessage, key: string) => {
@@ -578,7 +666,17 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                     style={{ marginTop: 3 }}
                   />
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 500, fontSize: 13 }}>{op.summary}</div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span style={{ fontWeight: 500, fontSize: 13 }}>{op.summary}</span>
+                      {op.kind === 'upsert_balance' && op.balance && (
+                        <span
+                          className={`tag ${op.balance.item_id ? 'tag-stock' : 'tag-cash'}`}
+                          style={{ fontSize: 10.5 }}
+                        >
+                          {op.balance.item_id ? '更新已有' : '新建账户'}
+                        </span>
+                      )}
+                    </div>
                     {op.source_quote && (
                       <div className="quote-snippet" style={{ marginTop: 4 }}>
                         “{op.source_quote}”
@@ -611,12 +709,13 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                           />
                           <input
                             className="input input-num"
+                            style={invalidDraftKeys.has(op.op_id) ? { borderColor: 'var(--tv-red)' } : undefined}
                             value={numDrafts[op.op_id] ?? ''}
                             onChange={(e) => {
                               const raw = e.target.value;
                               setNumDrafts((d) => ({ ...d, [op.op_id]: raw }));
                               const m = inputStringToMinor(raw, op.balance?.currency);
-                              if (m !== null) {
+                              if (m !== null && m >= 0) {
                                 updateOp(op.op_id, (cur) => ({
                                   ...cur,
                                   balance: cur.balance ? { ...cur.balance, amount_minor: m } : undefined,
@@ -638,14 +737,23 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                                   ? {
                                       ...cur.balance,
                                       currency: nextCurr,
-                                      ...(m !== null ? { amount_minor: m } : {}),
+                                      ...(m !== null && m >= 0 ? { amount_minor: m } : {}),
+                                      children: cur.balance.children?.map((ch, idx) => {
+                                        const chRaw = numDrafts[`${op.op_id}:ch:${idx}`] ?? '';
+                                        const cm = inputStringToMinor(chRaw, nextCurr);
+                                        return {
+                                          ...ch,
+                                          currency: nextCurr,
+                                          ...(cm !== null && cm >= 0 ? { amount_minor: cm } : {}),
+                                        };
+                                      }),
                                     }
                                   : undefined,
                               }));
                             }}
                             aria-label="币种"
                           >
-                            {CURRENCY_OPTIONS.map((c) => (
+                            {buildCurrencyOptions(op.balance.currency, detail.version.report_currency).map((c) => (
                               <option key={c} value={c}>
                                 {c}
                               </option>
@@ -717,12 +825,13 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                                   />
                                   <input
                                     className="input input-num"
+                                    style={invalidDraftKeys.has(chKey) ? { borderColor: 'var(--tv-red)' } : undefined}
                                     value={numDrafts[chKey] ?? ''}
                                     onChange={(e) => {
                                       const raw = e.target.value;
                                       setNumDrafts((d) => ({ ...d, [chKey]: raw }));
                                       const m = inputStringToMinor(raw, ch.currency);
-                                      if (m !== null) {
+                                      if (m !== null && m >= 0) {
                                         updateOp(op.op_id, (cur) => ({
                                           ...cur,
                                           balance: cur.balance
@@ -741,19 +850,27 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                                   <select
                                     className="select"
                                     value={ch.category}
-                                    onChange={(e) =>
+                                    onChange={(e) => {
+                                      const nextCat = e.target.value;
                                       updateOp(op.op_id, (cur) => ({
                                         ...cur,
                                         balance: cur.balance
                                           ? {
                                               ...cur.balance,
                                               children: cur.balance.children?.map((c, i) =>
-                                                i === idx ? { ...c, category: e.target.value } : c
+                                                i === idx
+                                                  ? {
+                                                      ...c,
+                                                      category: nextCat,
+                                                      item_type:
+                                                        nextCat === 'debt' ? 'liability' : 'asset',
+                                                    }
+                                                  : c
                                               ),
                                             }
                                           : undefined,
-                                      }))
-                                    }
+                                      }));
+                                    }}
                                     aria-label="子项类别"
                                   >
                                     {ASSET_CATEGORIES.map((c) => (
@@ -775,6 +892,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                       <div className="op-savings-grid">
                         <input
                           className="input input-num"
+                          style={invalidDraftKeys.has(op.op_id) ? { borderColor: 'var(--tv-red)' } : undefined}
                           value={numDrafts[op.op_id] ?? ''}
                           onChange={(e) => {
                             const raw = e.target.value;
@@ -795,17 +913,27 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                         <select
                           className="select"
                           value={op.savings.currency || detail.version.report_currency}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextCurr = e.target.value;
+                            const raw = numDrafts[op.op_id] ?? '';
+                            const m = inputStringToMinor(raw, nextCurr);
                             updateOp(op.op_id, (cur) => ({
                               ...cur,
                               savings: cur.savings
-                                ? { ...cur.savings, currency: e.target.value }
+                                ? {
+                                    ...cur.savings,
+                                    currency: nextCurr,
+                                    ...(m !== null ? { amount_minor: m } : {}),
+                                  }
                                 : undefined,
-                            }))
-                          }
+                            }));
+                          }}
                           aria-label="结余币种"
                         >
-                          {CURRENCY_OPTIONS.map((c) => (
+                          {buildCurrencyOptions(
+                            op.savings.currency,
+                            detail.version.report_currency
+                          ).map((c) => (
                             <option key={c} value={c}>
                               {c}
                             </option>
@@ -847,12 +975,13 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                         />
                         <input
                           className="input input-num"
+                          style={invalidDraftKeys.has(op.op_id) ? { borderColor: 'var(--tv-red)' } : undefined}
                           value={numDrafts[op.op_id] ?? ''}
                           onChange={(e) => {
                             const raw = e.target.value;
                             setNumDrafts((d) => ({ ...d, [op.op_id]: raw }));
                             const m = inputStringToMinor(raw, op.cashflow?.currency);
-                            if (m !== null) {
+                            if (m !== null && m >= 0) {
                               updateOp(op.op_id, (cur) => ({
                                 ...cur,
                                 cashflow: cur.cashflow
@@ -881,14 +1010,17 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                                 ? {
                                     ...cur.cashflow,
                                     currency: nextCurr,
-                                    ...(m !== null ? { amount_minor: m } : {}),
+                                    ...(m !== null && m >= 0 ? { amount_minor: m } : {}),
                                   }
                                 : undefined,
                             }));
                           }}
                           aria-label="收支币种"
                         >
-                          {CURRENCY_OPTIONS.map((c) => (
+                          {buildCurrencyOptions(
+                            op.cashflow.currency,
+                            detail.version.report_currency
+                          ).map((c) => (
                             <option key={c} value={c}>
                               {c}
                             </option>
@@ -943,6 +1075,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                       <div className="op-fx-grid">
                         <input
                           className="input input-num"
+                          style={invalidDraftKeys.has(op.op_id) ? { borderColor: 'var(--tv-red)' } : undefined}
                           value={numDrafts[op.op_id] ?? ''}
                           onChange={(e) => {
                             const raw = e.target.value;
@@ -1012,8 +1145,9 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                         key={opt}
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => handleSend(opt)}
+                        onClick={() => handleSend(opt, 'fast')}
                         disabled={loading}
+                        title="直通决策角色补全本轮草稿，无需重复辩论"
                       >
                         {opt}
                       </button>
@@ -1031,6 +1165,12 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                 </div>
               ))}
 
+            {isViewingOldVersion && activeProposal.proposal.operations.length > 0 && (
+              <div className="tag tag-warn" style={{ whiteSpace: 'normal' }}>
+                当前正在只读查看历史版本，请先切回最新版本后再确认写入草稿。
+              </div>
+            )}
+
             {activeProposal.proposal.operations.length > 0 && (
               <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 4, flexWrap: 'wrap' }}>
                 <button
@@ -1044,8 +1184,8 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={confirming || selectedCount === 0}
-                  onClick={handleConfirm}
+                  disabled={confirming || selectedCount === 0 || invalidDraftKeys.size > 0 || isViewingOldVersion}
+                  onClick={() => handleConfirm(false)}
                 >
                   {confirming ? '提交中...' : `确认所选修改（${selectedCount} 项）`}
                 </button>
@@ -1059,16 +1199,30 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
             <div className="notice-text" style={{ fontSize: 12.5 }}>
               {errorMsg}
             </div>
-            {input.trim() && llm.configured && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => handleSend()}
-                disabled={loading}
-              >
-                重试
-              </button>
-            )}
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {conflictStale && activeProposal && !isViewingOldVersion && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => handleConfirm(true)}
+                  disabled={confirming}
+                >
+                  按最新草稿重新确认
+                </button>
+              )}
+              {lastAttemptRef.current && llm.configured && !conflictStale && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    handleSend(lastAttemptRef.current!.text, lastAttemptRef.current!.mode)
+                  }
+                  disabled={loading}
+                >
+                  重试
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -1079,7 +1233,9 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
           rows={3}
           placeholder={
             llm.configured
-              ? '向决策角色提问、报余额或聊明年计划……（Ctrl+Enter 发送）'
+              ? chatMode === 'fast'
+                ? '快速整理模式：直接报账户余额、收支或汇率，由决策角色快速生成草稿……（Ctrl+Enter 发送）'
+                : '向决策角色提问、报余额或聊明年计划……（Ctrl+Enter 发送）'
               : '尚未配置 Agent 模型，可先在工作台手工编辑'
           }
           value={input}
@@ -1093,17 +1249,47 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
           }}
         />
         <div className="chat-foot-bar">
-          <span className="muted" style={{ fontSize: 11.5 }}>
-            正方 → 反方 → 决策总结 · 草稿经确认后入账
-          </span>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={!llm.configured || needsCloudDisclosure || loading || !input.trim()}
-            onClick={() => handleSend()}
-          >
-            {loading ? '团队讨论中...' : '发送'}
-          </button>
+          <div className="pill-group" role="group" aria-label="对话模式">
+            <button
+              type="button"
+              className={`pill-btn ${chatMode === 'team' ? 'active' : ''}`}
+              style={{ padding: '2px 8px', fontSize: 11.5 }}
+              disabled={loading}
+              onClick={() => setChatMode('team')}
+              title="正方进取 → 反方审慎 → 决策总结与草稿提取"
+            >
+              团队讨论
+            </button>
+            <button
+              type="button"
+              className={`pill-btn ${chatMode === 'fast' ? 'active' : ''}`}
+              style={{ padding: '2px 8px', fontSize: 11.5 }}
+              disabled={loading}
+              onClick={() => setChatMode('fast')}
+              title="跳过正反方辩论，直通决策角色快速整理账本草稿"
+            >
+              快速整理
+            </button>
+          </div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            {loading && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={handleStopStream}
+              >
+                停止
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={!llm.configured || needsCloudDisclosure || loading || !input.trim()}
+              onClick={() => handleSend()}
+            >
+              {loading ? (chatMode === 'fast' ? '整理中...' : '团队讨论中...') : '发送'}
+            </button>
+          </div>
         </div>
       </div>
     </aside>

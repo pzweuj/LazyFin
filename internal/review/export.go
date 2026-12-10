@@ -36,6 +36,7 @@ func ExportLedgerCSV(datasets []YearDataset) ([]byte, error) {
 		"汇率日期",
 		"汇率来源",
 		"折算金额",
+		"折算状态",
 		"报告币种",
 		"是否估算",
 		"是否计入汇总",
@@ -89,10 +90,11 @@ func ExportLedgerCSV(datasets []YearDataset) ([]byte, error) {
 				rateStr = FormatRateMicro(*b.FXRateMicro)
 			}
 			convStr := ""
+			convStatus := "已折算"
 			if b.ConvertedMinor != nil {
 				convStr = FormatMinorPlain(*b.ConvertedMinor, reportCurr)
 			} else if b.MissingFX {
-				convStr = "缺少汇率"
+				convStatus = "缺少汇率"
 			}
 			confirmedAt := ""
 			if b.ConfirmedAt != nil {
@@ -110,23 +112,24 @@ func ExportLedgerCSV(datasets []YearDataset) ([]byte, error) {
 				recordType,
 				b.ValuationDate,
 				confirmedAt,
-				b.Platform,
-				accountLabel,
-				b.DisplayName,
-				CategoryLabel(b.Category),
-				b.Market,
+				sanitizeCSVText(b.Platform),
+				sanitizeCSVText(accountLabel),
+				sanitizeCSVText(b.DisplayName),
+				sanitizeCSVText(CategoryLabel(b.Category)),
+				sanitizeCSVText(b.Market),
 				FormatMinorPlain(b.AmountMinor, b.Currency),
 				b.Currency,
 				rateStr,
 				b.FXRateDate,
-				b.FXRateSource,
+				sanitizeCSVText(b.FXRateSource),
 				convStr,
+				convStatus,
 				reportCurr,
 				boolCN(b.IsEstimated),
 				boolCN(b.IncludeInTotal),
 				carried,
 				sourceTypeCN(b.SourceType),
-				b.SourceQuote,
+				sanitizeCSVText(b.SourceQuote),
 				b.AccountID,
 			}
 			if err := w.Write(row); err != nil {
@@ -141,10 +144,11 @@ func ExportLedgerCSV(datasets []YearDataset) ([]byte, error) {
 				rateStr = FormatRateMicro(*cf.FXRateMicro)
 			}
 			convStr := ""
+			convStatus := "已折算"
 			if cf.ConvertedMinor != nil {
 				convStr = FormatMinorPlain(*cf.ConvertedMinor, reportCurr)
 			} else if cf.MissingFX {
-				convStr = "缺少汇率"
+				convStatus = "缺少汇率"
 			}
 
 			row := []string{
@@ -156,21 +160,22 @@ func ExportLedgerCSV(datasets []YearDataset) ([]byte, error) {
 				"",
 				directionLabel(cf.Direction),
 				"",
-				cf.Name,
-				CategoryLabel(cf.Category),
+				sanitizeCSVText(cf.Name),
+				sanitizeCSVText(CategoryLabel(cf.Category)),
 				"",
 				FormatMinorPlain(cf.AmountMinor, cf.Currency),
 				cf.Currency,
 				rateStr,
 				cf.FXRateDate,
-				cf.FXRateSource,
+				sanitizeCSVText(cf.FXRateSource),
 				convStr,
+				convStatus,
 				reportCurr,
 				boolCN(cf.IsEstimated),
 				boolCN(cf.IncludeInTotal),
 				"",
 				sourceTypeCN(cf.SourceType),
-				cf.SourceQuote,
+				sanitizeCSVText(cf.SourceQuote),
 				"",
 			}
 			if err := w.Write(row); err != nil {
@@ -192,7 +197,7 @@ func ExportPivotCSV(p PivotResult) ([]byte, error) {
 	buf.Write(utf8BOM)
 	w := csv.NewWriter(&buf)
 
-	rowHeader := dimLabelCN(p.Request.RowDim)
+	rowHeader := dimLabelForMetricCN(p.Request.Metric, p.Request.RowDim)
 	header := []string{rowHeader}
 	for _, col := range p.Columns {
 		header = append(header, col.Label)
@@ -254,7 +259,7 @@ func ExportPivotCSV(p PivotResult) ([]byte, error) {
 	}
 
 	for _, row := range p.Rows {
-		line := []string{row.Label}
+		line := []string{sanitizeCSVText(row.Label)}
 		for _, col := range p.Columns {
 			c, ok := row.Cells[col.Key]
 			line = append(line, formatCell(c, ok))
@@ -291,12 +296,17 @@ func ExportPivotCSV(p PivotResult) ([]byte, error) {
 	}
 
 	if p.NoCrossYearNote != "" {
-		if err := w.Write([]string{"说明", p.NoCrossYearNote}); err != nil {
+		if err := w.Write([]string{"说明", sanitizeCSVText(p.NoCrossYearNote)}); err != nil {
+			return nil, err
+		}
+	}
+	if p.MixedCurrencyNote != "" {
+		if err := w.Write([]string{"币种说明", sanitizeCSVText(p.MixedCurrencyNote)}); err != nil {
 			return nil, err
 		}
 	}
 	if p.AllocationNote != "" {
-		if err := w.Write([]string{"口径说明", p.AllocationNote}); err != nil {
+		if err := w.Write([]string{"口径说明", sanitizeCSVText(p.AllocationNote)}); err != nil {
 			return nil, err
 		}
 	}
@@ -330,6 +340,20 @@ func sourceTypeCN(st string) string {
 	}
 }
 
+func dimLabelForMetricCN(metric, dim string) string {
+	if metric == "cashflow" {
+		switch dim {
+		case "category":
+			return "收支分类"
+		case "account":
+			return "项目名称"
+		default:
+			return "收支方向"
+		}
+	}
+	return dimLabelCN(dim)
+}
+
 func dimLabelCN(dim string) string {
 	switch dim {
 	case "platform":
@@ -346,5 +370,23 @@ func dimLabelCN(dim string) string {
 		return "币种"
 	default:
 		return dim
+	}
+}
+
+// sanitizeCSVText neutralizes spreadsheet formula injection for free-form text cells
+// without modifying numeric columns.
+func sanitizeCSVText(s string) string {
+	if s == "" {
+		return ""
+	}
+	trimmed := strings.TrimLeft(s, " ")
+	if trimmed == "" {
+		return s
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	default:
+		return s
 	}
 }

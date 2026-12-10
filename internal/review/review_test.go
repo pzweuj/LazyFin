@@ -275,3 +275,199 @@ func TestSavingsSingleSideGuardAndYoYDualScope(t *testing.T) {
 		t.Fatalf("expected SameScopeDeltaMinor=0 across 1 shared account, got %+v", sum.YoY)
 	}
 }
+
+func TestMoneyOverflowAndPlainDecimalValidation(t *testing.T) {
+	invalidAmounts := []string{"1/3", "1e100", "1E5", strings.Repeat("9", 40), "9223372036854775807", "12.3.4", "abc"}
+	for _, raw := range invalidAmounts {
+		if _, err := ParseDecimalToMinor(raw, "CNY"); err == nil {
+			t.Fatalf("expected ParseDecimalToMinor(%q) to fail", raw)
+		}
+	}
+	for _, raw := range []string{"1/3", "1e20", "0", "-7.25", "9999999999999999"} {
+		if _, err := ParseRateToMicro(raw); err == nil {
+			t.Fatalf("expected ParseRateToMicro(%q) to fail", raw)
+		}
+	}
+	if _, err := ConvertMinor(1<<62, "USD", "CNY", 7_250_000); err == nil {
+		t.Fatalf("expected ConvertMinor to reject int64 overflow")
+	}
+	if v, err := ParseDecimalToMinor("-1,234.56", "CNY"); err != nil || v != -123456 {
+		t.Fatalf("expected -123456, got %d err=%v", v, err)
+	}
+}
+
+func TestCategorySeparationPartialFXIsolationAndYoYParentNames(t *testing.T) {
+	vPrior := ArchiveVersion{ID: "vp", Year: 2025, VersionNo: 1, Status: StatusArchived, ReportCurrency: "USD"}
+	vCurr := ArchiveVersion{ID: "vc", Year: 2026, VersionNo: 1, Status: StatusDraft, ReportCurrency: "CNY"}
+
+	pAsset := "p-asset"
+	pLiab := "p-liab"
+	currBals := []BalanceItem{
+		{ID: pAsset, AccountID: "acc-alipay", DisplayName: "支付宝", Platform: "支付宝", ItemType: ItemTypeAsset, Category: CatOtherAsset, AmountMinor: 100000 * 100, Currency: "CNY", IncludeInTotal: true},
+		{ID: "c-a1", AccountID: "acc-alipay", ParentItemID: &pAsset, DisplayName: "支付宝基金", Platform: "支付宝", ItemType: ItemTypeAsset, Category: CatFund, AmountMinor: 60000 * 100, Currency: "CNY", IncludeInTotal: true},
+		{ID: "c-a2", AccountID: "acc-alipay", ParentItemID: &pAsset, DisplayName: "支付宝 · 未分类余项", Platform: "支付宝", ItemType: ItemTypeAsset, Category: CatUnclassified, AmountMinor: 40000 * 100, Currency: "CNY", IncludeInTotal: true, IsUnclassified: true},
+		{ID: pLiab, AccountID: "acc-debt", DisplayName: "综合贷款", Platform: "银行", ItemType: ItemTypeLiability, Category: CatDebt, AmountMinor: 50000 * 100, Currency: "CNY", IncludeInTotal: true},
+		{ID: "c-l1", AccountID: "acc-debt", ParentItemID: &pLiab, DisplayName: "消费贷", Platform: "银行", ItemType: ItemTypeLiability, Category: CatDebt, AmountMinor: 20000 * 100, Currency: "CNY", IncludeInTotal: true},
+		{ID: "c-l2", AccountID: "acc-debt", ParentItemID: &pLiab, DisplayName: "综合贷款 · 未分类余项", Platform: "银行", ItemType: ItemTypeLiability, Category: CatUnclassified, AmountMinor: 30000 * 100, Currency: "CNY", IncludeInTotal: true, IsUnclassified: true},
+	}
+	// Cashflow-only foreign currency missing FX must NOT make balance-sheet net worth partial
+	cfs := []CashflowItem{
+		{ID: "cf-eur", Direction: DirExpense, Category: "travel", Name: "欧洲旅行", AmountMinor: 2000 * 100, Currency: "EUR", IncludeInTotal: true},
+	}
+	priorBals := []BalanceItem{
+		{ID: "pb1", AccountID: "acc-alipay", DisplayName: "支付宝", Platform: "支付宝", ItemType: ItemTypeAsset, Category: CatFund, AmountMinor: 10000 * 100, Currency: "USD", IncludeInTotal: true},
+	}
+
+	sum, _, _ := ComputeYearSummary(vCurr, currBals, cfs, nil, &vPrior, priorBals, nil)
+	if len(sum.MissingFXCurrencies) != 1 || sum.MissingFXCurrencies[0] != "EUR" {
+		t.Fatalf("expected EUR reported in MissingFXCurrencies, got %v", sum.MissingFXCurrencies)
+	}
+	var sawFXNoteWithoutNetWorthImpact bool
+	for _, w := range sum.Warnings {
+		if w.Code == "missing_fx" && strings.Contains(w.Message, "净资产汇总不受影响") {
+			sawFXNoteWithoutNetWorthImpact = true
+		}
+	}
+	if !sawFXNoteWithoutNetWorthImpact {
+		t.Fatalf("expected missing_fx warning stating net worth is unaffected, got %+v", sum.Warnings)
+	}
+	// Verify cashflow-only missing FX on clean balances (no unclassified remainders) leaves IsPartial=false
+	cleanBals := []BalanceItem{
+		{ID: "clean-1", AccountID: "acc-clean", DisplayName: "招行", ItemType: ItemTypeAsset, Category: CatCash, AmountMinor: 100000 * 100, Currency: "CNY", IncludeInTotal: true},
+	}
+	cleanSum, _, _ := ComputeYearSummary(vCurr, cleanBals, cfs, nil, nil, nil, nil)
+	if cleanSum.IsPartial {
+		t.Fatalf("cashflow-only missing FX must not set balance IsPartial=true; warnings=%+v", cleanSum.Warnings)
+	}
+	var sawAssetUnclass, sawLiabUnclass bool
+	for _, cat := range sum.Categories {
+		if cat.Category == CatUnclassified && cat.ItemType == ItemTypeAsset && cat.TotalMinor == 40000*100 {
+			sawAssetUnclass = true
+		}
+		if cat.Category == CatUnclassified && cat.ItemType == ItemTypeLiability && cat.TotalMinor == 30000*100 && cat.Label == "未分类负债" {
+			sawLiabUnclass = true
+		}
+	}
+	if !sawAssetUnclass || !sawLiabUnclass {
+		t.Fatalf("expected separate asset and liability unclassified categories, got %+v", sum.Categories)
+	}
+	if sum.YoY.PriorReportCurrency != "USD" || sum.YoY.Comparable {
+		t.Fatalf("expected cross-currency YoY with PriorReportCurrency=USD and Comparable=false, got %+v", sum.YoY)
+	}
+}
+
+func TestMultiYearMixedCurrencyPivotAndCashflowDirectionSeparation(t *testing.T) {
+	v25 := ArchiveVersion{ID: "v25", Year: 2025, VersionNo: 1, Status: StatusArchived, ReportCurrency: "USD"}
+	v26 := ArchiveVersion{ID: "v26", Year: 2026, VersionNo: 1, Status: StatusDraft, ReportCurrency: "CNY"}
+	frozenUSD := int64(10000 * 100)
+	ds := []YearDataset{
+		{
+			Version: v25,
+			Balances: []BalanceItem{
+				{ID: "b25", AccountID: "a1", DisplayName: "IBKR", Platform: "IBKR", ItemType: ItemTypeAsset, Category: CatStock, AmountMinor: 10000 * 100, Currency: "USD", IncludeInTotal: true, FrozenConvertedMinor: &frozenUSD},
+			},
+		},
+		{
+			Version: v26,
+			Balances: []BalanceItem{
+				{ID: "b26", AccountID: "a2", DisplayName: "招行", Platform: "招行", ItemType: ItemTypeAsset, Category: CatCash, AmountMinor: 100000 * 100, Currency: "CNY", IncludeInTotal: true},
+			},
+			Cashflows: []CashflowItem{
+				{ID: "cf-alloc", Direction: DirAllocation, Category: "other", Name: "其他配置", AmountMinor: 10000 * 100, Currency: "CNY", IncludeInTotal: true},
+				{ID: "cf-exp", Direction: DirExpense, Category: "other", Name: "其他支出", AmountMinor: 20000 * 100, Currency: "CNY", IncludeInTotal: true},
+				{ID: "cf-inc", Direction: DirIncome, Category: "other", Name: "其他收入", AmountMinor: 50000 * 100, Currency: "CNY", IncludeInTotal: true},
+			},
+		},
+	}
+
+	piv := ComputePivot(PivotRequest{Metric: "asset", RowDim: "platform", ColDim: "year", ValueMode: "converted"}, ds)
+	if piv.ShowRowTotals || piv.MixedCurrencyNote == "" {
+		t.Fatalf("expected mixed currency segregation with ShowRowTotals=false and note, got totals=%v note=%q", piv.ShowRowTotals, piv.MixedCurrencyNote)
+	}
+	if len(piv.Columns) != 2 || !strings.Contains(piv.Columns[0].Label, "USD") || !strings.Contains(piv.Columns[1].Label, "CNY") {
+		t.Fatalf("expected columns labeled with their respective currencies, got %+v", piv.Columns)
+	}
+
+	pivCF := ComputePivot(PivotRequest{Metric: "cashflow", RowDim: "category", ColDim: "year", ValueMode: "converted", Years: []int{2026}}, ds)
+	if len(pivCF.Rows) != 3 {
+		t.Fatalf("expected 3 separate cashflow direction rows for category 'other', got %+v", pivCF.Rows)
+	}
+	if !strings.HasPrefix(pivCF.Rows[0].Key, DirIncome+":") || !strings.HasPrefix(pivCF.Rows[1].Key, DirExpense+":") || !strings.HasPrefix(pivCF.Rows[2].Key, DirAllocation+":") {
+		t.Fatalf("expected semantic cashflow row ordering income -> expense -> allocation, got %+v", pivCF.Rows)
+	}
+}
+
+func TestPlanRunwayMonthsAndWarnings(t *testing.T) {
+	inc := int64(120000 * 100)
+	liv := int64(120000 * 100) // 10,000/month
+	plan := NextYearPlan{
+		ID:                      "p-warn",
+		BaseYear:                2026,
+		TargetYear:              2027,
+		ReportCurrency:          "CNY",
+		OpeningCashMinor:        240000 * 100, // 240k + (120k - 150k) - 120k living - 80k extra repay = 10k -> 1.0 month runway
+		ExpectedIncomeMinor:     &inc,
+		LivingAndInsuranceMinor: &liv,
+		IncomeStressDropMinor:   150000 * 100, // exceeds expected income (120k)
+		Scenarios: []PlanScenario{
+			{ID: "s1", PresetKey: PlanPresetEarlyRepay, Name: "提前还款", NewInvestmentMinor: 0, ExtraDebtRepayMinor: 80000 * 100},
+		},
+	}
+	calc := ComputePlan(plan, YearSummary{
+		ConfirmedCashMinor:    240000 * 100,
+		TotalLiabilitiesMinor: 50000 * 100,
+	})
+	if len(calc.Warnings) == 0 {
+		t.Fatalf("expected plan-level warning when stress drop exceeds expected income")
+	}
+	sc := calc.Scenarios[0]
+	if sc.CashRunwayMonths == nil || *sc.CashRunwayMonths != 1.0 {
+		var got float64
+		if sc.CashRunwayMonths != nil {
+			got = *sc.CashRunwayMonths
+		}
+		t.Fatalf("expected CashRunwayMonths=1.0, got %v (ptr=%v)", got, sc.CashRunwayMonths)
+	}
+	if sc.DebtPrincipalReduced != 50000*100 {
+		t.Fatalf("expected DebtPrincipalReduced capped at base liabilities 5000000, got %d", sc.DebtPrincipalReduced)
+	}
+	if len(sc.Warnings) == 0 {
+		t.Fatalf("expected scenario warning when extra debt repay exceeds base liabilities")
+	}
+}
+
+func TestCSVFormulaInjectionSanitizationAndStatusColumn(t *testing.T) {
+	v := ArchiveVersion{ID: "v1", Year: 2026, VersionNo: 1, Status: StatusDraft, ReportCurrency: "CNY"}
+	ds := []YearDataset{{
+		Version: v,
+		Balances: []BalanceItem{
+			{ID: "b1", AccountID: "a1", DisplayName: "=SUM(A1:A2)", Platform: "+招行", ItemType: ItemTypeAsset, Category: CatCash, AmountMinor: 1000 * 100, Currency: "USD", IncludeInTotal: true, SourceQuote: "@evil"},
+		},
+		Cashflows: []CashflowItem{
+			{ID: "cf1", Direction: DirExpense, Category: "living", Name: "-房租", AmountMinor: 5000 * 100, Currency: "CNY", IncludeInTotal: true},
+		},
+	}}
+
+	ledgerBytes, err := ExportLedgerCSV(ds)
+	if err != nil {
+		t.Fatalf("ExportLedgerCSV: %v", err)
+	}
+	ledgerStr := string(ledgerBytes)
+	if !strings.Contains(ledgerStr, "'=SUM(A1:A2)") || !strings.Contains(ledgerStr, "'+招行") || !strings.Contains(ledgerStr, "'@evil") || !strings.Contains(ledgerStr, "'-房租") {
+		t.Fatalf("expected formula-injection prefixes sanitized in ledger CSV:\n%s", ledgerStr)
+	}
+	if !strings.Contains(ledgerStr, "折算状态") || !strings.Contains(ledgerStr, "缺少汇率") {
+		t.Fatalf("expected dedicated conversion status column with 缺少汇率:\n%s", ledgerStr)
+	}
+
+	pivCF := ComputePivot(PivotRequest{Metric: "cashflow", RowDim: "category", ColDim: "year", ValueMode: "converted"}, ds)
+	pivBytes, err := ExportPivotCSV(pivCF)
+	if err != nil {
+		t.Fatalf("ExportPivotCSV: %v", err)
+	}
+	pivStr := string(pivBytes)
+	// Negative numeric net cashflow (-5000.00) must stay pure numeric (NOT prefixed with ')
+	if !strings.Contains(pivStr, "-5000.00") || strings.Contains(pivStr, "'-5000.00") {
+		t.Fatalf("expected negative numeric cell to remain pure numeric in pivot CSV:\n%s", pivStr)
+	}
+}

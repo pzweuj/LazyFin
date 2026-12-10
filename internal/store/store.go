@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -118,9 +120,10 @@ func (s *Store) openAndMigrate() error {
 	// If migrating an already populated database, take a consistent pre-migration backup first.
 	if existed && len(applied) > 0 && len(pending) > 0 {
 		backupDir := filepath.Join(filepath.Dir(s.dbPath), "backups")
-		if err := os.MkdirAll(backupDir, 0o755); err == nil {
+		if err := os.MkdirAll(backupDir, 0o700); err == nil {
 			backupPath := filepath.Join(backupDir, fmt.Sprintf("pre-migrate-%s.db", time.Now().UTC().Format("20060102-150405")))
 			_ = s.vacuumIntoLocked(context.Background(), backupPath)
+			pruneBackupFiles(backupDir, "pre-migrate-", 10)
 		}
 	}
 
@@ -146,6 +149,9 @@ func (s *Store) openAndMigrate() error {
 		}
 	}
 
+	// Tighten DB file permissions on Unix-like hosts (best-effort; no-op on Windows).
+	_ = os.Chmod(s.dbPath, 0o600)
+
 	return nil
 }
 
@@ -170,8 +176,11 @@ func (s *Store) Health(ctx context.Context) error {
 func (s *Store) vacuumIntoLocked(ctx context.Context, destPath string) error {
 	_ = os.Remove(destPath)
 	escaped := strings.ReplaceAll(destPath, "'", "''")
-	_, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped))
-	return err
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+		return err
+	}
+	_ = os.Chmod(destPath, 0o600)
+	return nil
 }
 
 // BackupToFile creates a consistent single-file SQLite snapshot (flushing active WAL transactions)
@@ -183,7 +192,11 @@ func (s *Store) BackupToFile(ctx context.Context, destPath string) error {
 	if err != nil {
 		return err
 	}
-	return sanitizeBackupFile(ctx, destPath)
+	if err := sanitizeBackupFile(ctx, destPath); err != nil {
+		_ = os.Remove(destPath)
+		return err
+	}
+	return nil
 }
 
 func sanitizeBackupFile(ctx context.Context, path string) error {
@@ -194,17 +207,51 @@ func sanitizeBackupFile(ctx context.Context, path string) error {
 	defer db.Close()
 
 	// Strip ephemeral login sessions and plaintext third-party LLM API keys so exported backups never leak secrets.
-	_, _ = db.ExecContext(ctx, `DELETE FROM user_sessions;`)
-	_, _ = db.ExecContext(ctx, `DELETE FROM app_settings WHERE key = 'llm_api_key' OR key LIKE 'agent_%_api_key';`)
+	if _, err := db.ExecContext(ctx, `DELETE FROM user_sessions;`); err != nil {
+		return fmt.Errorf("strip user_sessions from backup: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM app_settings WHERE key = 'llm_api_key' OR key LIKE 'agent_%_api_key';`); err != nil {
+		return fmt.Errorf("strip api keys from backup: %w", err)
+	}
+
+	var leftoverSessions, leftoverKeys int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_sessions;`).Scan(&leftoverSessions); err != nil {
+		return fmt.Errorf("verify sanitized sessions: %w", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM app_settings WHERE key = 'llm_api_key' OR key LIKE 'agent_%_api_key';`).Scan(&leftoverKeys); err != nil {
+		return fmt.Errorf("verify sanitized api keys: %w", err)
+	}
+	if leftoverSessions != 0 || leftoverKeys != 0 {
+		return fmt.Errorf("backup sanitization incomplete (sessions=%d, keys=%d)", leftoverSessions, leftoverKeys)
+	}
+
 	// Reclaim freed pages so deleted secrets do not remain in unallocated SQLite pages.
 	if _, err := db.ExecContext(ctx, `VACUUM;`); err != nil {
 		return fmt.Errorf("vacuum sanitized backup: %w", err)
 	}
+	_ = os.Chmod(path, 0o600)
 	return nil
 }
 
+func sqliteReadOnlyDSN(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	slashed := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     slashed,
+		RawQuery: "mode=ro",
+	}
+	return u.String()
+}
+
 // RestoreFromFile validates an uploaded SQLite database file, backs up the current database,
-// atomically replaces the database file, and reopens + migrates it.
+// atomically replaces the database file, and reopens + migrates it (rolling back on failure).
 func (s *Store) RestoreFromFile(ctx context.Context, srcPath string) error {
 	// 1. Verify SQLite file header before opening
 	f, err := os.Open(srcPath)
@@ -218,8 +265,8 @@ func (s *Store) RestoreFromFile(ctx context.Context, srcPath string) error {
 		return fmt.Errorf("%w: not a SQLite 3 database file", ErrInvalidBackup)
 	}
 
-	// 2. Open candidate DB read-only and run integrity + schema check
-	candDB, err := sql.Open("sqlite", srcPath)
+	// 2. Open candidate DB strictly read-only and run integrity, schema, and foreign-key checks
+	candDB, err := sql.Open("sqlite", sqliteReadOnlyDSN(srcPath))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidBackup, err)
 	}
@@ -237,20 +284,35 @@ func (s *Store) RestoreFromFile(ctx context.Context, srcPath string) error {
 			return fmt.Errorf("%w: missing required table %s", ErrInvalidBackup, tbl)
 		}
 	}
+	fkRows, err := candDB.QueryContext(ctx, `PRAGMA foreign_key_check;`)
+	if err != nil {
+		_ = candDB.Close()
+		return fmt.Errorf("%w: foreign key check failed: %v", ErrInvalidBackup, err)
+	}
+	hasFKViolation := fkRows.Next()
+	_ = fkRows.Close()
+	if hasFKViolation {
+		_ = candDB.Close()
+		return fmt.Errorf("%w: foreign key integrity violation detected", ErrInvalidBackup)
+	}
 	_ = candDB.Close()
 
-	// 3. Lock store, take safety backup of existing DB, swap cleanly
+	// 3. Lock store, take safety backup of existing DB, swap cleanly with rollback protection
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var safetyPath string
 	backupDir := filepath.Join(filepath.Dir(s.dbPath), "backups")
-	if err := os.MkdirAll(backupDir, 0o755); err == nil && fileNonEmpty(s.dbPath) {
-		safetyPath := filepath.Join(backupDir, fmt.Sprintf("pre-restore-%s.db", time.Now().UTC().Format("20060102-150405")))
-		_ = s.vacuumIntoLocked(ctx, safetyPath)
+	if err := os.MkdirAll(backupDir, 0o700); err == nil && fileNonEmpty(s.dbPath) {
+		candSafety := filepath.Join(backupDir, fmt.Sprintf("pre-restore-%s.db", time.Now().UTC().Format("20060102-150405")))
+		if err := s.vacuumIntoLocked(context.Background(), candSafety); err == nil {
+			safetyPath = candSafety
+			pruneBackupFiles(backupDir, "pre-restore-", 10)
+		}
 	}
 
 	if s.db != nil {
-		_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
+		_, _ = s.db.ExecContext(context.Background(), `PRAGMA wal_checkpoint(TRUNCATE);`)
 		_ = s.db.Close()
 		s.db = nil
 	}
@@ -259,16 +321,48 @@ func (s *Store) RestoreFromFile(ctx context.Context, srcPath string) error {
 	_ = os.Remove(s.dbPath + "-wal")
 	_ = os.Remove(s.dbPath + "-shm")
 
-	if err := copyFile(srcPath, s.dbPath); err != nil {
-		// Attempt to reopen original if copy failed
+	rollback := func() {
+		_ = os.Remove(s.dbPath + "-wal")
+		_ = os.Remove(s.dbPath + "-shm")
+		if safetyPath != "" && fileNonEmpty(safetyPath) {
+			_ = copyFile(safetyPath, s.dbPath)
+		}
 		_ = s.openAndMigrate()
+	}
+
+	if err := copyFile(srcPath, s.dbPath); err != nil {
+		rollback()
 		return fmt.Errorf("replace db file: %w", err)
 	}
 
 	if err := s.openAndMigrate(); err != nil {
-		return fmt.Errorf("reopen restored db: %w", err)
+		rollback()
+		return fmt.Errorf("%w: reopen/migrate restored db failed: %v", ErrInvalidBackup, err)
 	}
 	return nil
+}
+
+func pruneBackupFiles(dir, prefix string, keep int) {
+	if keep <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var matched []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), ".db") {
+			matched = append(matched, e.Name())
+		}
+	}
+	if len(matched) <= keep {
+		return
+	}
+	sort.Strings(matched)
+	for _, name := range matched[:len(matched)-keep] {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }
 
 func (s *Store) now() time.Time {

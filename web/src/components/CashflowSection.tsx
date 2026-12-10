@@ -3,15 +3,17 @@ import { api } from '../api/client';
 import type { CashflowItem, YearDetailResponse } from '../types';
 import {
   CASHFLOW_CATEGORIES,
-  CURRENCY_OPTIONS,
+  buildCurrencyOptions,
   categoryLabel,
   directionLabel,
   formatMoney,
+  inputStringToMinor,
   minorToInputString,
 } from '../utils/format';
 
 interface CashflowSectionProps {
   detail: YearDetailResponse;
+  hasPriorYear: boolean;
   isViewingOldVersion: boolean;
   onDetailChange: (detail: YearDetailResponse) => void;
   onToast: (msg: string) => void;
@@ -19,6 +21,7 @@ interface CashflowSectionProps {
 
 export const CashflowSection: React.FC<CashflowSectionProps> = ({
   detail,
+  hasPriorYear,
   isViewingOldVersion,
   onDetailChange,
   onToast,
@@ -41,6 +44,8 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
   const [cfCurr, setCfCurr] = useState(reportCurr);
   const [cfEst, setCfEst] = useState(false);
   const [cfQuote, setCfQuote] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [copyingPrior, setCopyingPrior] = useState(false);
 
   const orderedCashflows = useMemo(() => {
     const parents = cashflows.filter((c) => !c.parent_item_id);
@@ -53,14 +58,27 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
       }
     }
     const list: { item: CashflowItem; isChild: boolean }[] = [];
+    const seen = new Set<string>();
     for (const p of parents) {
       list.push({ item: p, isChild: false });
+      seen.add(p.id);
       for (const ch of byParent.get(p.id) || []) {
         list.push({ item: ch, isChild: true });
+        seen.add(ch.id);
+      }
+    }
+    for (const c of cashflows) {
+      if (!seen.has(c.id)) {
+        list.push({ item: c, isChild: Boolean(c.parent_item_id) });
       }
     }
     return list;
   }, [cashflows]);
+
+  const currencyChoices = useMemo(
+    () => buildCurrencyOptions(reportCurr, cfCurr, ...cashflows.map((c) => c.currency)),
+    [reportCurr, cfCurr, cashflows]
+  );
 
   const openNewCashflow = (parent?: CashflowItem) => {
     setCfEditId(undefined);
@@ -104,6 +122,20 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
 
   const submitCashflow = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (cfMode === 'annual') {
+      const m = inputStringToMinor(cfAmount, cfCurr);
+      if (m === null || m < 0) {
+        onToast('请输入有效的非负全年金额');
+        return;
+      }
+    } else {
+      const mm = inputStringToMinor(cfMonthly, cfCurr);
+      const mc = Number(cfMonths);
+      if (mm === null || mm < 0 || !Number.isInteger(mc) || mc < 1 || mc > 24) {
+        onToast('请输入有效的非负月度金额与覆盖月数（1–24）');
+        return;
+      }
+    }
     try {
       const updated = await api.upsertCashflow(year, {
         id: cfEditId,
@@ -134,10 +166,28 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
     try {
       const updated = await api.deleteCashflow(year, id);
       const forked = version.status === 'archived' && updated.version.status === 'draft';
+      setConfirmDeleteId(null);
       onDetailChange(updated);
       onToast('已删除收支记录' + (forked ? '（已自动派生修订草稿，原归档版保留）' : ''));
     } catch (err) {
       onToast(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const handleCopyPriorCashflows = async () => {
+    setCopyingPrior(true);
+    try {
+      const res = await api.copyPriorCashflows(year);
+      onDetailChange(res.detail);
+      if (res.copied > 0) {
+        onToast(`已参考上年带入 ${res.copied} 项固定收支（已标估算，请按今年实际微调）`);
+      } else {
+        onToast('上年没有可带入的新固定收支项目');
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '带入上年固定收支失败');
+    } finally {
+      setCopyingPrior(false);
     }
   };
 
@@ -148,9 +198,22 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
           <h2 className="section-title">全年现金收支</h2>
         </div>
         {!isViewingOldVersion && (
-          <button type="button" className="btn btn-sm" onClick={() => openNewCashflow()}>
-            + 添加收支 / 调配
-          </button>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            {hasPriorYear && cashflows.length === 0 && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={copyingPrior}
+                onClick={handleCopyPriorCashflows}
+                title="参考上年固定收支结构带入（自动排除一次性旅行消费，带入后标记为估算供微调）"
+              >
+                {copyingPrior ? '带入中...' : '参考上年固定收支'}
+              </button>
+            )}
+            <button type="button" className="btn btn-sm" onClick={() => openNewCashflow()}>
+              + 添加收支 / 调配
+            </button>
+          </div>
         )}
       </div>
 
@@ -259,7 +322,7 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
             <div className="field">
               <label>币种</label>
               <select className="select" value={cfCurr} onChange={(e) => setCfCurr(e.target.value)}>
-                {CURRENCY_OPTIONS.map((c) => (
+                {currencyChoices.map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
@@ -388,13 +451,33 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
                               其中项
                             </button>
                           )}
-                          <button
-                            type="button"
-                            className="btn btn-danger-ghost btn-sm"
-                            onClick={() => handleDeleteCashflow(cf.id)}
-                          >
-                            删
-                          </button>
+                          {confirmDeleteId === cf.id ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-danger-ghost btn-sm"
+                                style={{ borderColor: 'var(--tag-debt-border)' }}
+                                onClick={() => handleDeleteCashflow(cf.id)}
+                              >
+                                确认
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => setConfirmDeleteId(null)}
+                              >
+                                取消
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-danger-ghost btn-sm"
+                              onClick={() => setConfirmDeleteId(cf.id)}
+                            >
+                              删
+                            </button>
+                          )}
                         </td>
                       )}
                     </tr>
@@ -482,13 +565,33 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
                           + 其中项
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="btn btn-danger-ghost btn-sm"
-                        onClick={() => handleDeleteCashflow(cf.id)}
-                      >
-                        删除
-                      </button>
+                      {confirmDeleteId === cf.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-danger-ghost btn-sm"
+                            style={{ borderColor: 'var(--tag-debt-border)' }}
+                            onClick={() => handleDeleteCashflow(cf.id)}
+                          >
+                            确认删除
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-danger-ghost btn-sm"
+                          onClick={() => setConfirmDeleteId(cf.id)}
+                        >
+                          删除
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

@@ -264,8 +264,9 @@ type SavingsSummary struct {
 // YoYComparison captures comparable net worth change between current and nearest prior archive.
 type YoYComparison struct {
 	HasPrior               bool     `json:"has_prior"`
-	PriorYear              int      `json:"prior_year,omitempty"`
-	PriorVersionNo         int      `json:"prior_version_no,omitempty"`
+	PriorYear             int      `json:"prior_year,omitempty"`
+	PriorReportCurrency   string   `json:"prior_report_currency,omitempty"`
+	PriorVersionNo        int      `json:"prior_version_no,omitempty"`
 	PriorVersionLabel      string   `json:"prior_version_label,omitempty"`
 	PriorDateRange         string   `json:"prior_date_range,omitempty"`
 	CurrentDateRange       string   `json:"current_date_range,omitempty"`
@@ -390,9 +391,11 @@ type ScenarioCalculation struct {
 	PreAllocationCashMinor   *int64       `json:"pre_allocation_cash_minor,omitempty"`
 	ProjectedEndingCashMinor *int64       `json:"projected_ending_cash_minor,omitempty"`
 	BaselineEndingCashMinor  *int64       `json:"baseline_ending_cash_minor,omitempty"`
-	StressImpactMinor        int64        `json:"stress_impact_minor"`
-	DebtPrincipalReduced     int64        `json:"debt_principal_reduced"`
-	DebtNote                 string       `json:"debt_note,omitempty"`
+	StressImpactMinor        int64    `json:"stress_impact_minor"`
+	DebtPrincipalReduced     int64    `json:"debt_principal_reduced"`
+	DebtNote                 string   `json:"debt_note,omitempty"`
+	CashRunwayMonths         *float64 `json:"cash_runway_months,omitempty"`
+	Warnings                 []string `json:"warnings,omitempty"`
 }
 
 // PlanCalculation is the full computed output for the Next-Year Plan page.
@@ -406,6 +409,7 @@ type PlanCalculation struct {
 	TotalLiabilitiesMinor  int64                 `json:"total_liabilities_minor"`
 	Ready                  bool                  `json:"ready"`
 	MissingFields          []string              `json:"missing_fields,omitempty"`
+	Warnings               []string              `json:"warnings,omitempty"`
 	EffectiveIncomeMinor   *int64                `json:"effective_income_minor,omitempty"`
 	PreAllocationCashMinor *int64                `json:"pre_allocation_cash_minor,omitempty"`
 	Scenarios              []ScenarioCalculation `json:"scenarios"`
@@ -501,6 +505,7 @@ type PivotResult struct {
 	ShowRowTotals         bool                 `json:"show_row_totals"`
 	MultiYearSplitApplied bool                 `json:"multi_year_split_applied,omitempty"`
 	NoCrossYearNote       string               `json:"no_cross_year_note,omitempty"`
+	MixedCurrencyNote     string               `json:"mixed_currency_note,omitempty"`
 	AllocationNote        string               `json:"allocation_note,omitempty"`
 	Columns         []PivotColumn        `json:"columns"`
 	Rows            []PivotRow           `json:"rows"`

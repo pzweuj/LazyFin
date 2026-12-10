@@ -91,8 +91,20 @@ func pow10BigInt(n int) *big.Int {
 
 // RoundHalfUp rounds a rational number to the nearest integer using half-away-from-zero rounding.
 func RoundHalfUp(r *big.Rat) int64 {
+	v, err := RoundHalfUpChecked(r)
+	if err != nil {
+		if r != nil && r.Sign() < 0 {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	return v
+}
+
+// RoundHalfUpChecked rounds a rational number using half-away-from-zero and rejects int64 overflow.
+func RoundHalfUpChecked(r *big.Rat) (int64, error) {
 	if r == nil || r.Sign() == 0 {
-		return 0
+		return 0, nil
 	}
 	neg := r.Sign() < 0
 	absRat := new(big.Rat).Abs(r)
@@ -109,7 +121,37 @@ func RoundHalfUp(r *big.Rat) int64 {
 	if neg {
 		q.Neg(q)
 	}
-	return q.Int64()
+	if !q.IsInt64() {
+		return 0, fmt.Errorf("numeric value overflows int64")
+	}
+	return q.Int64(), nil
+}
+
+// isPlainDecimal validates standard plain decimal syntax (no fractions like "1/3" or scientific notation like "1e100").
+func isPlainDecimal(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+	}
+	if i >= len(s) {
+		return false
+	}
+	hasDigit := false
+	hasDot := false
+	for ; i < len(s); i++ {
+		ch := s[i]
+		if ch >= '0' && ch <= '9' {
+			hasDigit = true
+		} else if ch == '.' && !hasDot {
+			hasDot = true
+		} else {
+			return false
+		}
+	}
+	return hasDigit
 }
 
 // ParseDecimalToMinor parses a decimal string (e.g., "12345.67", "-500") into currency minor units
@@ -119,6 +161,9 @@ func ParseDecimalToMinor(input string, currency string) (int64, error) {
 	if cleaned == "" {
 		return 0, fmt.Errorf("empty amount")
 	}
+	if !isPlainDecimal(cleaned) {
+		return 0, fmt.Errorf("invalid decimal amount %q", input)
+	}
 	r, ok := new(big.Rat).SetString(cleaned)
 	if !ok {
 		return 0, fmt.Errorf("invalid decimal amount %q", input)
@@ -126,7 +171,7 @@ func ParseDecimalToMinor(input string, currency string) (int64, error) {
 	digits := CurrencyMinorDigits(currency)
 	scale := new(big.Rat).SetInt(pow10BigInt(digits))
 	scaled := new(big.Rat).Mul(r, scale)
-	return RoundHalfUp(scaled), nil
+	return RoundHalfUpChecked(scaled)
 }
 
 // ParseRateToMicro parses a positive decimal FX rate string into fixed-point micro units (1e6).
@@ -134,6 +179,9 @@ func ParseRateToMicro(input string) (int64, error) {
 	cleaned := strings.TrimSpace(strings.ReplaceAll(input, ",", ""))
 	if cleaned == "" {
 		return 0, fmt.Errorf("empty exchange rate")
+	}
+	if !isPlainDecimal(cleaned) {
+		return 0, fmt.Errorf("invalid exchange rate %q", input)
 	}
 	r, ok := new(big.Rat).SetString(cleaned)
 	if !ok {
@@ -143,7 +191,10 @@ func ParseRateToMicro(input string) (int64, error) {
 		return 0, fmt.Errorf("exchange rate must be positive")
 	}
 	scaled := new(big.Rat).Mul(r, big.NewRat(RateScale, 1))
-	val := RoundHalfUp(scaled)
+	val, err := RoundHalfUpChecked(scaled)
+	if err != nil {
+		return 0, fmt.Errorf("exchange rate overflow")
+	}
 	if val <= 0 {
 		return 0, fmt.Errorf("exchange rate too small")
 	}
@@ -173,7 +224,7 @@ func ConvertMinor(amountMinor int64, fromCurrency, toCurrency string, rateMicro 
 	den.Mul(den, big.NewInt(RateScale))
 
 	rat := new(big.Rat).SetFrac(num, den)
-	return RoundHalfUp(rat), nil
+	return RoundHalfUpChecked(rat)
 }
 
 // FormatMinorPlain formats minor units into a plain decimal string without grouping (e.g., "12345.67").

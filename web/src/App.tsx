@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from './api/client';
+import { api, setUnauthorizedHandler } from './api/client';
 import { AgentDrawer } from './components/AgentDrawer';
 import { AnnualReviewPage } from './components/AnnualReviewPage';
 import { AuthScreen } from './components/AuthScreen';
@@ -41,6 +41,8 @@ export const App: React.FC = () => {
   const [activeYear, setActiveYear] = useState<number | null>(null);
   const [yearDetail, setYearDetail] = useState<YearDetailResponse | null>(null);
   const [loadingYear, setLoadingYear] = useState(false);
+  const yearReqSeqRef = useRef(0);
+  const skipNextLoadYearRef = useRef<number | null>(null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     return localStorage.getItem('lazyfin_sidebar_collapsed') === 'true';
@@ -97,12 +99,19 @@ export const App: React.FC = () => {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Check authentication status first
+  // Check authentication status first & register global 401 handler
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      api
+        .getAuthMe()
+        .then((st) => setAuth(st))
+        .catch(() => setAuth({ authenticated: false, needs_setup: false }));
+    });
     api
       .getAuthMe()
       .then((st) => setAuth(st))
       .catch(() => setAuth({ authenticated: false, needs_setup: false }));
+    return () => setUnauthorizedHandler(null);
   }, []);
 
   const loadOverview = useCallback(
@@ -145,14 +154,19 @@ export const App: React.FC = () => {
 
   const loadYearDetail = useCallback(
     async (year: number, versionId?: string) => {
+      const seq = ++yearReqSeqRef.current;
       setLoadingYear(true);
       try {
         const d = await api.getYear(year, versionId);
+        if (seq !== yearReqSeqRef.current) return;
         setYearDetail(d);
       } catch (err) {
+        if (seq !== yearReqSeqRef.current) return;
         showToast(err instanceof Error ? err.message : '加载年度档案失败');
       } finally {
-        setLoadingYear(false);
+        if (seq === yearReqSeqRef.current) {
+          setLoadingYear(false);
+        }
       }
     },
     [showToast]
@@ -160,6 +174,10 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (auth?.authenticated && activeYear !== null) {
+      if (skipNextLoadYearRef.current === activeYear) {
+        skipNextLoadYearRef.current = null;
+        return;
+      }
       loadYearDetail(activeYear);
     }
   }, [auth?.authenticated, activeYear, loadYearDetail]);
@@ -167,6 +185,8 @@ export const App: React.FC = () => {
   const handleStartYear = async (year: number, reportCurrency = 'CNY', openChatAfter = false) => {
     try {
       const detail = await api.createYear(year, reportCurrency);
+      yearReqSeqRef.current++;
+      skipNextLoadYearRef.current = year;
       setYearDetail(detail);
       setActiveYear(year);
       setActiveTab('review');
@@ -266,7 +286,11 @@ export const App: React.FC = () => {
     activeYear !== null &&
     (fxRates.length > 0 ||
       (yearDetail?.balances || []).some((b) => b.currency !== activeReportCurr) ||
-      (yearDetail?.cashflows || []).some((c) => c.currency !== activeReportCurr));
+      (yearDetail?.cashflows || []).some((c) => c.currency !== activeReportCurr) ||
+      (yearDetail?.version.self_reported_savings_minor !== undefined &&
+        Boolean(yearDetail.version.self_reported_savings_currency) &&
+        yearDetail.version.self_reported_savings_currency !== activeReportCurr));
+  const detailRefreshKey = `${yearDetail?.version.id ?? ''}:${yearDetail?.version.revision ?? 0}`;
   const isEditableDraft =
     yearDetail !== null &&
     yearDetail.version.status === 'draft' &&
@@ -807,11 +831,20 @@ export const App: React.FC = () => {
             )}
 
             {activeTab === 'pivot' && years.length > 0 && (
-              <PivotPage years={years} activeYear={activeYear} onToast={showToast} />
+              <PivotPage
+                years={years}
+                activeYear={activeYear}
+                refreshKey={detailRefreshKey}
+                onToast={showToast}
+              />
             )}
 
             {activeTab === 'plan' && activeYear !== null && (
-              <PlanPage baseYear={activeYear} onToast={showToast} />
+              <PlanPage
+                baseYear={activeYear}
+                refreshKey={detailRefreshKey}
+                onToast={showToast}
+              />
             )}
           </main>
         </div>

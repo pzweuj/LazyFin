@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -62,74 +65,83 @@ func NormalizeAPIType(raw string) string {
 	}
 }
 
-func (s *Store) getAgentModelRecord(ctx context.Context, role string) (AgentModelRecord, error) {
-	prefix := "agent_" + role + "_"
-	apiType, err := s.GetSetting(ctx, prefix+"api_type")
-	if err != nil {
-		return AgentModelRecord{}, err
+func normalizeEndpointForKeyGuard(raw string) string {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if idx := strings.Index(s, "?"); idx >= 0 {
+		s = strings.TrimRight(s[:idx], "/")
 	}
-	endpoint, err := s.GetSetting(ctx, prefix+"endpoint")
-	if err != nil {
-		return AgentModelRecord{}, err
+	for _, suffix := range []string{"/chat/completions", "/responses"} {
+		if strings.HasSuffix(strings.ToLower(s), suffix) {
+			s = strings.TrimRight(s[:len(s)-len(suffix)], "/")
+		}
 	}
-	apiKey, err := s.GetSetting(ctx, prefix+"api_key")
-	if err != nil {
-		return AgentModelRecord{}, err
-	}
-	model, err := s.GetSetting(ctx, prefix+"model")
-	if err != nil {
-		return AgentModelRecord{}, err
-	}
-	prompt, err := s.GetSetting(ctx, prefix+"prompt")
-	if err != nil {
-		return AgentModelRecord{}, err
-	}
-
-	return AgentModelRecord{
-		Role:         role,
-		APIType:      NormalizeAPIType(apiType),
-		Endpoint:     strings.TrimRight(strings.TrimSpace(endpoint), "/"),
-		APIKey:       strings.TrimSpace(apiKey),
-		Model:        strings.TrimSpace(model),
-		SystemPrompt: strings.TrimSpace(prompt),
-	}, nil
+	return strings.ToLower(s)
 }
 
-// GetLLMTeamConfig reads persisted per-agent configurations from app_settings,
-// automatically migrating legacy single-agent llm_* keys into the decision role if present.
-func (s *Store) GetLLMTeamConfig(ctx context.Context) (LLMTeamConfigRecord, error) {
-	pro, err := s.getAgentModelRecord(ctx, AgentRolePro)
-	if err != nil {
-		return LLMTeamConfigRecord{}, err
+func validateEndpointURL(raw string) error {
+	ep := strings.TrimSpace(raw)
+	if ep == "" {
+		return nil
 	}
-	con, err := s.getAgentModelRecord(ctx, AgentRoleCon)
-	if err != nil {
-		return LLMTeamConfigRecord{}, err
+	u, err := url.Parse(ep)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("%w: 端点地址必须为合法的 http:// 或 https:// URL", ErrInvalidOperation)
 	}
-	dec, err := s.getAgentModelRecord(ctx, AgentRoleDecision)
+	return nil
+}
+
+func loadSettingsMapQuery(ctx context.Context, q queryRower) (map[string]string, error) {
+	rows, err := q.QueryContext(ctx, `
+		SELECT key, value FROM app_settings
+		WHERE key LIKE 'agent_%' OR key IN ('llm_base_url', 'llm_api_key', 'llm_model', 'llm_timeout_seconds')
+	`)
 	if err != nil {
-		return LLMTeamConfigRecord{}, err
+		return nil, err
 	}
+	defer rows.Close()
+	m := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		m[k] = v
+	}
+	return m, rows.Err()
+}
+
+func teamConfigFromSettingsMap(m map[string]string) LLMTeamConfigRecord {
+	readRole := func(role string) AgentModelRecord {
+		prefix := "agent_" + role + "_"
+		return AgentModelRecord{
+			Role:         role,
+			APIType:      NormalizeAPIType(m[prefix+"api_type"]),
+			Endpoint:     strings.TrimRight(strings.TrimSpace(m[prefix+"endpoint"]), "/"),
+			APIKey:       strings.TrimSpace(m[prefix+"api_key"]),
+			Model:        strings.TrimSpace(m[prefix+"model"]),
+			SystemPrompt: strings.TrimSpace(m[prefix+"prompt"]),
+		}
+	}
+
+	pro := readRole(AgentRolePro)
+	con := readRole(AgentRoleCon)
+	dec := readRole(AgentRoleDecision)
 
 	// Backward compatibility: if decision has no dedicated settings yet, fall back to legacy single-LLM keys.
 	if dec.Endpoint == "" && dec.APIKey == "" && dec.Model == "" {
-		legacyEndpoint, _ := s.GetSetting(ctx, "llm_base_url")
-		legacyKey, _ := s.GetSetting(ctx, "llm_api_key")
-		legacyModel, _ := s.GetSetting(ctx, "llm_model")
+		legacyEndpoint := strings.TrimRight(strings.TrimSpace(m["llm_base_url"]), "/")
+		legacyKey := strings.TrimSpace(m["llm_api_key"])
+		legacyModel := strings.TrimSpace(m["llm_model"])
 		if legacyEndpoint != "" || legacyKey != "" || legacyModel != "" {
-			dec.Endpoint = strings.TrimRight(strings.TrimSpace(legacyEndpoint), "/")
-			dec.APIKey = strings.TrimSpace(legacyKey)
-			dec.Model = strings.TrimSpace(legacyModel)
+			dec.Endpoint = legacyEndpoint
+			dec.APIKey = legacyKey
+			dec.Model = legacyModel
 			dec.APIType = APITypeChat
 		}
 	}
 
-	timeoutStr, err := s.GetSetting(ctx, "llm_timeout_seconds")
-	if err != nil {
-		return LLMTeamConfigRecord{}, err
-	}
-	timeoutSec := 60
-	if n, err := strconv.Atoi(strings.TrimSpace(timeoutStr)); err == nil && n >= 5 && n <= 300 {
+	timeoutSec := 0
+	if n, err := strconv.Atoi(strings.TrimSpace(m["llm_timeout_seconds"])); err == nil && n >= 5 && n <= 300 {
 		timeoutSec = n
 	}
 
@@ -138,38 +150,87 @@ func (s *Store) GetLLMTeamConfig(ctx context.Context) (LLMTeamConfigRecord, erro
 		Con:            con,
 		Decision:       dec,
 		TimeoutSeconds: timeoutSec,
-	}, nil
+	}
 }
 
-// SaveLLMTeamConfig persists per-agent model configurations in app_settings.
-// Empty APIKey keeps each role's existing stored key unless ClearAPIKey=true.
-func (s *Store) SaveLLMTeamConfig(ctx context.Context, in LLMTeamConfigUpdateInput) (LLMTeamConfigRecord, error) {
-	cur, err := s.GetLLMTeamConfig(ctx)
+// GetLLMTeamConfig reads persisted per-agent configurations atomically from app_settings,
+// automatically migrating legacy single-agent llm_* keys into the decision role if present.
+func (s *Store) GetLLMTeamConfig(ctx context.Context) (LLMTeamConfigRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	m, err := loadSettingsMapQuery(ctx, s.db)
 	if err != nil {
 		return LLMTeamConfigRecord{}, err
+	}
+	return teamConfigFromSettingsMap(m), nil
+}
+
+// SaveLLMTeamConfig persists per-agent model configurations atomically in a single SQLite transaction.
+// Empty APIKey keeps each role's existing stored key ONLY when the endpoint stays unchanged (and ClearAPIKey=false);
+// switching to a different endpoint without providing a new key clears the old key so secrets never leak across hosts.
+func (s *Store) SaveLLMTeamConfig(ctx context.Context, in LLMTeamConfigUpdateInput) (LLMTeamConfigRecord, error) {
+	for _, upd := range []*AgentModelUpdateInput{in.Pro, in.Con, in.Decision} {
+		if upd != nil {
+			if err := validateEndpointURL(upd.Endpoint); err != nil {
+				return LLMTeamConfigRecord{}, err
+			}
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return LLMTeamConfigRecord{}, err
+	}
+
+	m, err := loadSettingsMapQuery(ctx, tx)
+	if err != nil {
+		_ = tx.Rollback()
+		return LLMTeamConfigRecord{}, err
+	}
+	cur := teamConfigFromSettingsMap(m)
+	now := s.nowISO()
+
+	upsertSetting := func(k, v string) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO app_settings(key, value, updated_at) VALUES(?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+		`, k, v, now)
+		return err
 	}
 
 	saveRole := func(role string, prev AgentModelRecord, upd *AgentModelUpdateInput) error {
 		if upd == nil {
 			return nil
 		}
+		nextEndpoint := strings.TrimRight(strings.TrimSpace(upd.Endpoint), "/")
+		endpointChanged := nextEndpoint != "" && prev.Endpoint != "" &&
+			normalizeEndpointForKeyGuard(nextEndpoint) != normalizeEndpointForKeyGuard(prev.Endpoint)
+
 		nextKey := prev.APIKey
-		if upd.ClearAPIKey {
+		switch {
+		case upd.ClearAPIKey:
 			nextKey = ""
-		} else if strings.TrimSpace(upd.APIKey) != "" {
+		case strings.TrimSpace(upd.APIKey) != "":
 			nextKey = strings.TrimSpace(upd.APIKey)
+		case endpointChanged:
+			// Never carry an API key from one provider endpoint to a different provider endpoint.
+			nextKey = ""
 		}
 
 		prefix := "agent_" + role + "_"
 		pairs := map[string]string{
 			prefix + "api_type": NormalizeAPIType(upd.APIType),
-			prefix + "endpoint": strings.TrimRight(strings.TrimSpace(upd.Endpoint), "/"),
+			prefix + "endpoint": nextEndpoint,
 			prefix + "api_key":  nextKey,
 			prefix + "model":    strings.TrimSpace(upd.Model),
 			prefix + "prompt":   strings.TrimSpace(upd.SystemPrompt),
 		}
 		for k, v := range pairs {
-			if err := s.SetSetting(ctx, k, v); err != nil {
+			if err := upsertSetting(k, v); err != nil {
 				return err
 			}
 		}
@@ -177,13 +238,23 @@ func (s *Store) SaveLLMTeamConfig(ctx context.Context, in LLMTeamConfigUpdateInp
 	}
 
 	if err := saveRole(AgentRolePro, cur.Pro, in.Pro); err != nil {
+		_ = tx.Rollback()
 		return LLMTeamConfigRecord{}, err
 	}
 	if err := saveRole(AgentRoleCon, cur.Con, in.Con); err != nil {
+		_ = tx.Rollback()
 		return LLMTeamConfigRecord{}, err
 	}
 	if err := saveRole(AgentRoleDecision, cur.Decision, in.Decision); err != nil {
+		_ = tx.Rollback()
 		return LLMTeamConfigRecord{}, err
+	}
+	if in.Decision != nil {
+		// Remove legacy single-LLM keys once decision settings are explicitly saved so they cannot resurrect later.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM app_settings WHERE key IN ('llm_base_url', 'llm_api_key', 'llm_model')`); err != nil {
+			_ = tx.Rollback()
+			return LLMTeamConfigRecord{}, err
+		}
 	}
 
 	timeout := in.TimeoutSeconds
@@ -193,12 +264,24 @@ func (s *Store) SaveLLMTeamConfig(ctx context.Context, in LLMTeamConfigUpdateInp
 			timeout = 60
 		}
 	}
-	if err := s.SetSetting(ctx, "llm_timeout_seconds", strconv.Itoa(timeout)); err != nil {
+	if err := upsertSetting("llm_timeout_seconds", strconv.Itoa(timeout)); err != nil {
+		_ = tx.Rollback()
 		return LLMTeamConfigRecord{}, err
 	}
 
-	return s.GetLLMTeamConfig(ctx)
+	updatedMap, err := loadSettingsMapQuery(ctx, tx)
+	if err != nil {
+		_ = tx.Rollback()
+		return LLMTeamConfigRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return LLMTeamConfigRecord{}, err
+	}
+	return teamConfigFromSettingsMap(updatedMap), nil
 }
+
+// queryRower helper usage guard for sql import
+var _ *sql.Tx
 
 // MaskSecret returns a safe display mask for an API key without leaking the secret.
 func MaskSecret(secret string) string {

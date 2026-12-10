@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { api } from '../api/client';
 import type { YearDetailResponse } from '../types';
 import {
-  CURRENCY_OPTIONS,
+  buildCurrencyOptions,
   categoryTagClass,
   formatMoney,
   minorToInputString,
@@ -251,7 +251,7 @@ export const ReviewSummarySection: React.FC<ReviewSummarySectionProps> = ({
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
               {categories.map((c) => (
                 <div
-                  key={c.category}
+                  key={`${c.item_type}:${c.category}`}
                   style={{
                     padding: '8px 12px',
                     border: '1px solid var(--line-hairline)',
@@ -339,7 +339,7 @@ export const ReviewSummarySection: React.FC<ReviewSummarySectionProps> = ({
                       value={savCurr}
                       onChange={(e) => setSavCurr(e.target.value)}
                     >
-                      {CURRENCY_OPTIONS.map((c) => (
+                      {buildCurrencyOptions(savCurr, reportCurr).map((c) => (
                         <option key={c} value={c}>
                           {c}
                         </option>
@@ -397,7 +397,8 @@ export const ReviewSummarySection: React.FC<ReviewSummarySectionProps> = ({
                   <div>
                     上年净资产：
                     <strong className="num-inline">
-                      {formatMoney(yoy.prior_net_worth_minor, reportCurr)} {reportCurr}
+                      {formatMoney(yoy.prior_net_worth_minor, yoy.prior_report_currency || reportCurr)}{' '}
+                      {yoy.prior_report_currency || reportCurr}
                     </strong>
                     ，本年净资产：
                     <strong className="num-inline">

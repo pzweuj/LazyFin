@@ -565,3 +565,340 @@ func TestUnarchiveYearRevertsToEditableDraftAndClearsFrozenConversions(t *testin
 		t.Fatalf("expected LatestArchivedVersionID to fall back to v1 (%s), got %v", reArch1.Version.ID, unarch2.Archive.LatestArchivedVersionID)
 	}
 }
+
+func TestStoreValidationSecurityAndIntegrityHardening(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "hardening.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// 1. Rune-based password length validation ("密码" is 6 UTF-8 bytes but only 2 runes -> must reject)
+	if _, _, err := st.SetupSingleUser(ctx, "owner", "密码"); err == nil {
+		t.Fatalf("expected 2-rune Chinese password to be rejected")
+	}
+	if _, _, err := st.SetupSingleUser(ctx, "owner", "密码测试12"); err != nil {
+		t.Fatalf("expected 6-rune Chinese+digit password to succeed, got %v", err)
+	}
+
+	// 2. LLM endpoint scheme validation, automatic key clearing on endpoint switch, and legacy key cleanup
+	if _, err := st.SaveLLMTeamConfig(ctx, LLMTeamConfigUpdateInput{
+		Decision: &AgentModelUpdateInput{Endpoint: "javascript:alert(1)", Model: "m"},
+	}); err == nil {
+		t.Fatalf("expected non-http(s) endpoint to be rejected")
+	}
+	if _, err := st.SaveLLMTeamConfig(ctx, LLMTeamConfigUpdateInput{
+		Decision: &AgentModelUpdateInput{
+			APIType:  APITypeChat,
+			Endpoint: "https://api.host-a.example/v1",
+			APIKey:   "sk-host-a-secret",
+			Model:    "model-a",
+		},
+	}); err != nil {
+		t.Fatalf("save host-a failed: %v", err)
+	}
+	// Switching Decision to host-b without sending a new key MUST clear old host-a key
+	afterSwitch, err := st.SaveLLMTeamConfig(ctx, LLMTeamConfigUpdateInput{
+		Decision: &AgentModelUpdateInput{
+			APIType:  APITypeChat,
+			Endpoint: "https://api.host-b.example/v1",
+			Model:    "model-b",
+		},
+	})
+	if err != nil {
+		t.Fatalf("switch endpoint failed: %v", err)
+	}
+	if afterSwitch.Decision.APIKey != "" {
+		t.Fatalf("expected APIKey cleared after switching endpoint without new key, got %q", afterSwitch.Decision.APIKey)
+	}
+
+	// 3. Cross-year version_id lookup must fail with ErrNotFound
+	y25, err := st.EnsureYearArchive(ctx, 2025, "CNY")
+	if err != nil {
+		t.Fatalf("ensure 2025: %v", err)
+	}
+	if _, err := st.EnsureYearArchive(ctx, 2026, "CNY"); err != nil {
+		t.Fatalf("ensure 2026: %v", err)
+	}
+	if _, err := st.GetYearDetail(ctx, 2026, y25.Version.ID); err == nil {
+		t.Fatalf("expected GetYearDetail to reject cross-year version_id")
+	}
+
+	// 4. Negative amounts & invalid parent-child nesting/type mismatches must be rejected
+	if _, err := st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		DisplayName: "负余额", ItemType: "asset", Category: "cash", AmountMinor: -100, Currency: "CNY",
+	}); err == nil {
+		t.Fatalf("expected negative balance amount to be rejected")
+	}
+	if _, err := st.UpsertCashflowItem(ctx, 2026, CashflowUpsertInput{
+		Direction: "income", Category: "salary", Name: "负工资", AmountMinor: -100, Currency: "CNY",
+	}); err == nil {
+		t.Fatalf("expected negative cashflow amount to be rejected")
+	}
+
+	dParent, err := st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		DisplayName: "总账户", Platform: "招行", ItemType: "asset", Category: "other_asset", AmountMinor: 100000 * 100, Currency: "CNY", Confirmed: true,
+	})
+	if err != nil {
+		t.Fatalf("add parent: %v", err)
+	}
+	pID := dParent.Balances[0].ID
+
+	// Self-parent rejected
+	if _, err := st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		ID: pID, ParentItemID: &pID, DisplayName: "总账户", ItemType: "asset", Category: "other_asset", AmountMinor: 100000 * 100, Currency: "CNY", Confirmed: true,
+	}); err == nil {
+		t.Fatalf("expected self-parent balance to be rejected")
+	}
+	// Mismatched item_type under asset parent rejected
+	if _, err := st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		ParentItemID: &pID, DisplayName: "误挂负债", ItemType: "liability", Category: "debt", AmountMinor: 10000 * 100, Currency: "CNY", Confirmed: true,
+	}); err == nil {
+		t.Fatalf("expected liability child under asset parent to be rejected")
+	}
+	// Add valid child, then reject 3rd-level grandchild
+	dChild, err := st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		ParentItemID: &pID, DisplayName: "二级子项", ItemType: "asset", Category: "cash", AmountMinor: 40000 * 100, Currency: "CNY", Confirmed: true,
+	})
+	if err != nil {
+		t.Fatalf("add valid child: %v", err)
+	}
+	var childID string
+	for _, b := range dChild.Balances {
+		if b.DisplayName == "二级子项" {
+			childID = b.ID
+		}
+	}
+	if _, err := st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		ParentItemID: &childID, DisplayName: "三级孙项", ItemType: "asset", Category: "cash", AmountMinor: 10000 * 100, Currency: "CNY", Confirmed: true,
+	}); err == nil {
+		t.Fatalf("expected 3-level nested balance to be rejected")
+	}
+
+	// 5. RestoreFromFile must reject DB with broken foreign keys and keep current store healthy
+	brokenFKPath := filepath.Join(dir, "broken-fk.db")
+	if err := st.BackupToFile(ctx, brokenFKPath); err != nil {
+		t.Fatalf("backup for fk test: %v", err)
+	}
+	rawBroken, err := sql.Open("sqlite", brokenFKPath)
+	if err != nil {
+		t.Fatalf("open broken copy: %v", err)
+	}
+	_, _ = rawBroken.Exec(`PRAGMA foreign_keys = OFF; INSERT INTO balance_items(id, version_id, account_id, display_name, item_type, category, amount_minor, currency, valuation_date, source_type, created_at, updated_at) VALUES('orphan-1', 'nonexistent-ver', 'nonexistent-acc', '孤儿项', 'asset', 'cash', 100, 'CNY', '2026-12-10', 'manual', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z');`)
+	_ = rawBroken.Close()
+	if err := st.RestoreFromFile(ctx, brokenFKPath); err == nil {
+		t.Fatalf("expected RestoreFromFile to reject DB with foreign key violation")
+	}
+	if err := st.Health(ctx); err != nil {
+		t.Fatalf("live store must remain healthy after rejected restore: %v", err)
+	}
+}
+
+func TestCurrencyChangeResetsPlanAndCustomizationPreservation(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "plan-currency.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	if _, err := st.EnsureYearArchive(ctx, 2026, "CNY"); err != nil {
+		t.Fatalf("ensure 2026: %v", err)
+	}
+	_, _ = st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		DisplayName: "现金", ItemType: "asset", Category: "cash", AmountMinor: 100000 * 100, Currency: "CNY", Confirmed: true,
+	})
+	_, _ = st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		DisplayName: "房贷", ItemType: "liability", Category: "debt", AmountMinor: 200000 * 100, Currency: "CNY", Confirmed: true,
+	})
+	_, _ = st.UpsertCashflowItem(ctx, 2026, CashflowUpsertInput{
+		Direction: "income", Category: "salary", Name: "工资", AmountMinor: 300000 * 100, Currency: "CNY",
+	})
+
+	p1, err := st.GetOrCreatePlan(ctx, 2026)
+	if err != nil {
+		t.Fatalf("get plan: %v", err)
+	}
+	if len(p1.Plan.Scenarios) != 4 {
+		t.Fatalf("expected 4 initial scenarios including early_repay, got %d", len(p1.Plan.Scenarios))
+	}
+
+	// Customize plan: remove early_repay scenario, clear ExpectedIncomeMinor, select then clear SelectedScenarioID
+	onlyTwo := []review.PlanScenario{p1.Plan.Scenarios[0], p1.Plan.Scenarios[1]}
+	if _, err := st.UpdatePlan(ctx, 2026, PlanUpdateInput{
+		ClearExpectedIncome:   true,
+		ClearSelectedScenario: true,
+		Scenarios:             onlyTwo,
+	}); err != nil {
+		t.Fatalf("customize plan: %v", err)
+	}
+	pReload, err := st.GetOrCreatePlan(ctx, 2026)
+	if err != nil {
+		t.Fatalf("reload customized plan: %v", err)
+	}
+	if len(pReload.Plan.Scenarios) != 2 {
+		t.Fatalf("expected deleted early_repay NOT to be re-inserted, got %d scenarios", len(pReload.Plan.Scenarios))
+	}
+	if pReload.Plan.ExpectedIncomeMinor != nil {
+		t.Fatalf("expected user-cleared ExpectedIncomeMinor to stay nil, got %v", *pReload.Plan.ExpectedIncomeMinor)
+	}
+	if pReload.Plan.SelectedScenarioID != nil {
+		t.Fatalf("expected SelectedScenarioID cleared")
+	}
+
+	// Changing report currency CNY -> USD must reset unsaved plan numeric fields & currency cleanly
+	if _, err := st.UpdateYearReportCurrency(ctx, 2026, "USD"); err != nil {
+		t.Fatalf("update report currency: %v", err)
+	}
+	pUSD, err := st.GetOrCreatePlan(ctx, 2026)
+	if err != nil {
+		t.Fatalf("get plan after currency change: %v", err)
+	}
+	if pUSD.Plan.ReportCurrency != "USD" {
+		t.Fatalf("expected plan ReportCurrency=USD, got %q", pUSD.Plan.ReportCurrency)
+	}
+	if pUSD.Plan.OpeningCashMinor != 0 {
+		t.Fatalf("expected CNY opening cash cleared on USD switch without FX, got %d", pUSD.Plan.OpeningCashMinor)
+	}
+	if len(pUSD.Plan.Scenarios) < 2 {
+		t.Fatalf("expected scenarios regenerated after currency reset, got %d", len(pUSD.Plan.Scenarios))
+	}
+}
+
+func TestConfirmProposalCrossYearIdempotencyZeroOpsAndPendingTurns(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "confirm-guards.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	y25, err := st.EnsureYearArchive(ctx, 2025, "CNY")
+	if err != nil {
+		t.Fatalf("ensure 2025: %v", err)
+	}
+	arch25, err := st.ArchiveYear(ctx, 2025)
+	if err != nil {
+		t.Fatalf("archive 2025: %v", err)
+	}
+
+	// 1. 0 selected operations must fail BEFORE forking archived 2025!
+	if _, err := st.ConfirmProposal(ctx, 2025, ConfirmRequest{
+		VersionID:        arch25.Version.ID,
+		ExpectedRevision: arch25.Version.Revision,
+		IdempotencyKey:   "zero-op-key",
+		Operations:       []CandidateOperation{{OpID: "op1", Kind: "upsert_balance", Selected: false}},
+	}); err == nil {
+		t.Fatalf("expected error on 0 selected operations")
+	}
+	check25, _ := st.GetYearDetail(ctx, 2025, "")
+	if check25.Version.Status != review.StatusArchived || check25.Version.VersionNo != 1 {
+		t.Fatalf("0 selected ops must NOT fork archived version, got v%d status=%s", check25.Version.VersionNo, check25.Version.Status)
+	}
+
+	// 2. Same idempotency key used on 2025 and 2026 must be scoped per year
+	y26, err := st.EnsureYearArchive(ctx, 2026, "CNY")
+	if err != nil {
+		t.Fatalf("ensure 2026: %v", err)
+	}
+	_ = y25
+	res25, err := st.ConfirmProposal(ctx, 2025, ConfirmRequest{
+		VersionID:        arch25.Version.ID,
+		ExpectedRevision: arch25.Version.Revision,
+		IdempotencyKey:   "shared-key",
+		Operations: []CandidateOperation{{
+			OpID: "op-25", Kind: "upsert_balance", Selected: true,
+			Balance: &CandidateBalanceOp{DisplayName: "招行25", ItemType: "asset", Category: "cash", AmountMinor: 1000 * 100, Currency: "CNY"},
+		}},
+	})
+	if err != nil || res25.Duplicate {
+		t.Fatalf("2025 confirm failed: err=%v dup=%v", err, res25.Duplicate)
+	}
+	// Reusing the exact same idempotency key on another year MUST be rejected (never returning 2025's cached detail!)
+	if _, err := st.ConfirmProposal(ctx, 2026, ConfirmRequest{
+		VersionID:        y26.Version.ID,
+		ExpectedRevision: y26.Version.Revision,
+		IdempotencyKey:   "shared-key",
+		Operations: []CandidateOperation{{
+			OpID: "op-26", Kind: "upsert_balance", Selected: true,
+			Balance: &CandidateBalanceOp{DisplayName: "招行26", ItemType: "asset", Category: "cash", AmountMinor: 2000 * 100, Currency: "CNY"},
+		}},
+	}); err == nil {
+		t.Fatalf("expected cross-year reuse of the same idempotency key to be rejected")
+	}
+
+	// 3. Pending turn with actionable ops stays pending while clarifying-only (0-op) turn is auto-confirmed
+	turnWithOps, _ := st.SaveChatTurn(ctx, 2026, "msg1", "reply1", map[string]any{
+		"operations": []map[string]any{{"op_id": "op-a"}},
+	})
+	turnClarify, _ := st.SaveChatTurn(ctx, 2026, "msg2", "reply2", map[string]any{
+		"operations": []any{},
+	})
+	turnTarget, _ := st.SaveChatTurn(ctx, 2026, "msg3", "reply3", map[string]any{
+		"operations": []map[string]any{{"op_id": "op-b"}},
+	})
+	latest26, _ := st.GetYearDetail(ctx, 2026, "")
+	if _, err := st.ConfirmProposal(ctx, 2026, ConfirmRequest{
+		VersionID:        latest26.Version.ID,
+		ExpectedRevision: latest26.Version.Revision,
+		IdempotencyKey:   "turn-status-check",
+		TurnID:           turnTarget.ID,
+		Operations: []CandidateOperation{{
+			OpID: "op-b", Kind: "upsert_balance", Selected: true,
+			Balance: &CandidateBalanceOp{DisplayName: "工商", ItemType: "asset", Category: "cash", AmountMinor: 3000 * 100, Currency: "CNY"},
+		}},
+	}); err != nil {
+		t.Fatalf("confirm turnTarget failed: %v", err)
+	}
+	turns, _ := st.ListChatTurns(ctx, 2026)
+	statusByID := map[string]string{}
+	for _, tr := range turns {
+		statusByID[tr.ID] = tr.Status
+	}
+	if statusByID[turnTarget.ID] != "confirmed" {
+		t.Fatalf("expected target turn confirmed, got %q", statusByID[turnTarget.ID])
+	}
+	if statusByID[turnClarify.ID] != "confirmed" {
+		t.Fatalf("expected 0-op clarifying turn auto-confirmed, got %q", statusByID[turnClarify.ID])
+	}
+	if statusByID[turnWithOps.ID] != "pending" {
+		t.Fatalf("expected earlier turn with actionable operations to stay pending, got %q", statusByID[turnWithOps.ID])
+	}
+}
+
+func TestCopyPriorRecurringCashflows(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "copy-cf.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	_, _ = st.EnsureYearArchive(ctx, 2025, "CNY")
+	_, _ = st.UpsertCashflowItem(ctx, 2025, CashflowUpsertInput{Direction: "income", Category: "salary", Name: "工资", AmountMinor: 300000 * 100, Currency: "CNY"})
+	_, _ = st.UpsertCashflowItem(ctx, 2025, CashflowUpsertInput{Direction: "expense", Category: "living", Name: "生活费", AmountMinor: 120000 * 100, Currency: "CNY"})
+	_, _ = st.UpsertCashflowItem(ctx, 2025, CashflowUpsertInput{Direction: "expense", Category: "travel", Name: "日本旅行", AmountMinor: 30000 * 100, Currency: "CNY"})
+	_, _ = st.ArchiveYear(ctx, 2025)
+
+	_, _ = st.EnsureYearArchive(ctx, 2026, "CNY")
+	det, copied, err := st.CopyPriorRecurringCashflows(ctx, 2026)
+	if err != nil {
+		t.Fatalf("CopyPriorRecurringCashflows failed: %v", err)
+	}
+	if copied != 2 || len(det.Cashflows) != 2 {
+		t.Fatalf("expected 2 recurring cashflows copied (excluding travel), got copied=%d len=%d", copied, len(det.Cashflows))
+	}
+	for _, cf := range det.Cashflows {
+		if !cf.IsEstimated || cf.SourceType != review.SourceCarryOver {
+			t.Fatalf("expected copied cashflow marked estimated+carry_over, got %+v", cf)
+		}
+		if cf.Category == "travel" {
+			t.Fatalf("one-off travel expense must not be copied")
+		}
+	}
+}

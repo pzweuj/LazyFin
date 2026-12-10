@@ -178,7 +178,7 @@ func EffectiveIncludedBalances(items []BalanceItem) ([]BalanceItem, []DataWarnin
 					sameCurr = false
 					break
 				}
-				if !ch.IsUnclassified {
+				if !ch.IsUnclassified && ch.IncludeInTotal && ch.ItemType == it.ItemType {
 					childSum += ch.AmountMinor
 				}
 			}
@@ -224,7 +224,8 @@ func ComputeYearSummary(
 		Warnings:       append([]DataWarning{}, hierarchyWarnings...),
 	}
 
-	missingFXSet := make(map[string]bool)
+	balanceMissingFXSet := make(map[string]bool)
+	otherMissingFXSet := make(map[string]bool)
 	catMap := make(map[string]*CategorySubtotal)
 
 	for _, b := range balances {
@@ -250,14 +251,24 @@ func ComputeYearSummary(
 				catKey = CatOtherAsset
 			}
 		}
-		sub, ok := catMap[catKey]
+		itemType := b.ItemType
+		if itemType != ItemTypeLiability {
+			itemType = ItemTypeAsset
+		}
+		// Scope subtotal buckets by (itemType, category) so asset & liability unclassified remainders never merge.
+		mapKey := itemType + ":" + catKey
+		sub, ok := catMap[mapKey]
 		if !ok {
+			label := CategoryLabel(catKey)
+			if itemType == ItemTypeLiability && catKey == CatUnclassified {
+				label = "未分类负债"
+			}
 			sub = &CategorySubtotal{
 				Category: catKey,
-				Label:    CategoryLabel(catKey),
-				ItemType: b.ItemType,
+				Label:    label,
+				ItemType: itemType,
 			}
-			catMap[catKey] = sub
+			catMap[mapKey] = sub
 		}
 		sub.ItemCount++
 		if b.IsEstimated {
@@ -265,14 +276,14 @@ func ComputeYearSummary(
 		}
 
 		if b.MissingFX || b.ConvertedMinor == nil {
-			missingFXSet[b.Currency] = true
+			balanceMissingFXSet[b.Currency] = true
 			sub.HasMissingFX = true
 			continue
 		}
 
 		val := *b.ConvertedMinor
 		sub.TotalMinor += val
-		if b.ItemType == ItemTypeLiability {
+		if itemType == ItemTypeLiability {
 			summary.TotalLiabilitiesMinor += val
 		} else {
 			summary.TotalAssetsMinor += val
@@ -288,8 +299,16 @@ func ComputeYearSummary(
 
 	summary.NetWorthMinor = summary.TotalAssetsMinor - summary.TotalLiabilitiesMinor
 
-	// Order categories nicely
-	catOrder := []string{CatCash, CatStock, CatFund, CatOtherAsset, CatUnclassified, CatDebt}
+	// Order categories nicely (assets first, then liabilities)
+	catOrder := []string{
+		ItemTypeAsset + ":" + CatCash,
+		ItemTypeAsset + ":" + CatStock,
+		ItemTypeAsset + ":" + CatFund,
+		ItemTypeAsset + ":" + CatOtherAsset,
+		ItemTypeAsset + ":" + CatUnclassified,
+		ItemTypeLiability + ":" + CatDebt,
+		ItemTypeLiability + ":" + CatUnclassified,
+	}
 	seenCat := make(map[string]bool)
 	for _, k := range catOrder {
 		if sub, ok := catMap[k]; ok {
@@ -329,11 +348,11 @@ func ComputeYearSummary(
 				savings.SelfReportedMinor = &conv
 			} else {
 				savings.SelfReportedMissingFX = true
-				missingFXSet[selfCurr] = true
+				otherMissingFXSet[selfCurr] = true
 			}
 		} else {
 			savings.SelfReportedMissingFX = true
-			missingFXSet[selfCurr] = true
+			otherMissingFXSet[selfCurr] = true
 		}
 	}
 
@@ -342,7 +361,7 @@ func ComputeYearSummary(
 			continue
 		}
 		if cf.MissingFX || cf.ConvertedMinor == nil {
-			missingFXSet[cf.Currency] = true
+			otherMissingFXSet[cf.Currency] = true
 			if cf.Direction == DirIncome || cf.Direction == DirExpense {
 				savings.DerivedPartial = true
 			}
@@ -392,18 +411,34 @@ func ComputeYearSummary(
 	summary.Savings = savings
 
 	// Warnings & Partial flag
-	if len(missingFXSet) > 0 {
-		for c := range missingFXSet {
+	allMissingFX := make(map[string]bool, len(balanceMissingFXSet)+len(otherMissingFXSet))
+	for c := range balanceMissingFXSet {
+		allMissingFX[c] = true
+	}
+	for c := range otherMissingFXSet {
+		allMissingFX[c] = true
+	}
+	if len(allMissingFX) > 0 {
+		for c := range allMissingFX {
 			summary.MissingFXCurrencies = append(summary.MissingFXCurrencies, c)
 		}
 		sort.Strings(summary.MissingFXCurrencies)
-		summary.IsPartial = true
-		summary.Warnings = append(summary.Warnings, DataWarning{
-			Code:     "missing_fx",
-			Severity: "warning",
-			Message:  fmt.Sprintf("缺少 %s 折算 %s 的汇率，相关外币暂未计入汇总（当前净资产为已知部分）。", strings.Join(summary.MissingFXCurrencies, "、"), reportCurr),
-			Details:  summary.MissingFXCurrencies,
-		})
+		if len(balanceMissingFXSet) > 0 {
+			summary.IsPartial = true
+			summary.Warnings = append(summary.Warnings, DataWarning{
+				Code:     "missing_fx",
+				Severity: "warning",
+				Message:  fmt.Sprintf("缺少 %s 折算 %s 的汇率，相关外币暂未计入汇总（当前净资产为已知部分）。", strings.Join(summary.MissingFXCurrencies, "、"), reportCurr),
+				Details:  summary.MissingFXCurrencies,
+			})
+		} else {
+			summary.Warnings = append(summary.Warnings, DataWarning{
+				Code:     "missing_fx",
+				Severity: "warning",
+				Message:  fmt.Sprintf("缺少 %s 折算 %s 的汇率，相关收支或结余暂未折算计入（净资产汇总不受影响）。", strings.Join(summary.MissingFXCurrencies, "、"), reportCurr),
+				Details:  summary.MissingFXCurrencies,
+			})
+		}
 	}
 	if summary.UnclassifiedCount > 0 {
 		summary.IsPartial = true
@@ -455,17 +490,32 @@ func dateRangeString(items []BalanceItem) string {
 }
 
 func computeYoYComparison(currVer ArchiveVersion, currBalances []BalanceItem, priorVer ArchiveVersion, priorBalances []BalanceItem) YoYComparison {
-	yoy := YoYComparison{
-		HasPrior:          true,
-		PriorYear:         priorVer.Year,
-		PriorVersionNo:    priorVer.VersionNo,
-		PriorVersionLabel: priorVer.DisplayLabel(),
-		PriorDateRange:    dateRangeString(priorBalances),
-		CurrentDateRange:  dateRangeString(currBalances),
-	}
-
 	currCurr := NormalizeCurrency(currVer.ReportCurrency)
 	priorCurr := NormalizeCurrency(priorVer.ReportCurrency)
+
+	yoy := YoYComparison{
+		HasPrior:            true,
+		PriorYear:           priorVer.Year,
+		PriorReportCurrency: priorCurr,
+		PriorVersionNo:      priorVer.VersionNo,
+		PriorVersionLabel:   priorVer.DisplayLabel(),
+		PriorDateRange:      dateRangeString(priorBalances),
+		CurrentDateRange:    dateRangeString(currBalances),
+	}
+
+	// Resolve clean parent account names so split accounts never display as "xxx · 未分类余项"
+	currParentNameByID := make(map[string]string)
+	for _, b := range currBalances {
+		if b.ParentItemID == nil || *b.ParentItemID == "" {
+			currParentNameByID[b.ID] = b.DisplayName
+		}
+	}
+	priorParentNameByID := make(map[string]string)
+	for _, b := range priorBalances {
+		if b.ParentItemID == nil || *b.ParentItemID == "" {
+			priorParentNameByID[b.ID] = b.DisplayName
+		}
+	}
 
 	// Aggregate by account_id for scope comparability check
 	currByAcc := make(map[string]int64)
@@ -489,8 +539,14 @@ func computeYoYComparison(currVer ArchiveVersion, currBalances []BalanceItem, pr
 		}
 		currTotal += signed
 		currByAcc[b.AccountID] += signed
-		if currAccName[b.AccountID] == "" {
-			currAccName[b.AccountID] = b.DisplayName
+		accLabel := b.DisplayName
+		if b.ParentItemID != nil && *b.ParentItemID != "" {
+			if pName, ok := currParentNameByID[*b.ParentItemID]; ok && strings.TrimSpace(pName) != "" {
+				accLabel = pName
+			}
+		}
+		if currAccName[b.AccountID] == "" || !b.IsUnclassified {
+			currAccName[b.AccountID] = accLabel
 		}
 	}
 
@@ -515,8 +571,14 @@ func computeYoYComparison(currVer ArchiveVersion, currBalances []BalanceItem, pr
 		}
 		priorTotal += signed
 		priorByAcc[b.AccountID] += signed
-		if priorAccName[b.AccountID] == "" {
-			priorAccName[b.AccountID] = b.DisplayName
+		accLabel := b.DisplayName
+		if b.ParentItemID != nil && *b.ParentItemID != "" {
+			if pName, ok := priorParentNameByID[*b.ParentItemID]; ok && strings.TrimSpace(pName) != "" {
+				accLabel = pName
+			}
+		}
+		if priorAccName[b.AccountID] == "" || !b.IsUnclassified {
+			priorAccName[b.AccountID] = accLabel
 		}
 	}
 
@@ -642,10 +704,15 @@ func ComputePlan(plan NextYearPlan, baseSummary YearSummary) PlanCalculation {
 
 	var effIncome int64
 	var preAlloc int64
+	var annualCoreOutflow int64
 	if calc.Ready {
+		if plan.IncomeStressDropMinor > *plan.ExpectedIncomeMinor {
+			calc.Warnings = append(calc.Warnings, "压力测试减收金额高于预计到手收入，请确认压力假设是否符合预期。")
+		}
 		effIncome = *plan.ExpectedIncomeMinor - plan.IncomeStressDropMinor
 		calc.EffectiveIncomeMinor = &effIncome
-		preAlloc = plan.OpeningCashMinor + effIncome - *plan.LivingAndInsuranceMinor - plan.RegularDebtServiceMinor - plan.OneOffExpenseMinor
+		annualCoreOutflow = *plan.LivingAndInsuranceMinor + plan.RegularDebtServiceMinor
+		preAlloc = plan.OpeningCashMinor + effIncome - annualCoreOutflow - plan.OneOffExpenseMinor
 		calc.PreAllocationCashMinor = &preAlloc
 	}
 
@@ -655,11 +722,18 @@ func ComputePlan(plan NextYearPlan, baseSummary YearSummary) PlanCalculation {
 		if sc.OneOffOverrideMinor != nil {
 			oneOff = *sc.OneOffOverrideMinor
 		}
+		debtReduced := sc.ExtraDebtRepayMinor
+		var scWarnings []string
+		if sc.ExtraDebtRepayMinor > 0 && baseSummary.TotalLiabilitiesMinor > 0 && sc.ExtraDebtRepayMinor > baseSummary.TotalLiabilitiesMinor {
+			debtReduced = baseSummary.TotalLiabilitiesMinor
+			scWarnings = append(scWarnings, fmt.Sprintf("额外还本金额超过基期总负债（%s %s），有效本金压降按当前负债上限计。", FormatMinorPlain(baseSummary.TotalLiabilitiesMinor, plan.ReportCurrency), plan.ReportCurrency))
+		}
 		scCalc := ScenarioCalculation{
 			Scenario:             sc,
 			EffectiveOneOffMinor: oneOff,
 			StressImpactMinor:    -plan.IncomeStressDropMinor,
-			DebtPrincipalReduced: sc.ExtraDebtRepayMinor,
+			DebtPrincipalReduced: debtReduced,
+			Warnings:             scWarnings,
 		}
 		if sc.ExtraDebtRepayMinor > 0 {
 			scCalc.DebtNote = "仅反映现金流出与本金减少；未来月供或利息节省需具体还款规则支持。"
@@ -671,6 +745,13 @@ func ComputePlan(plan NextYearPlan, baseSummary YearSummary) PlanCalculation {
 			scCalc.PreAllocationCashMinor = &scPreAlloc
 			scCalc.ProjectedEndingCashMinor = &ending
 			scCalc.BaselineEndingCashMinor = &baseEnding
+			if annualCoreOutflow > 0 {
+				runway := (float64(ending) / float64(annualCoreOutflow)) * 12.0
+				if runway < 0 {
+					runway = 0
+				}
+				scCalc.CashRunwayMonths = &runway
+			}
 		}
 		calc.Scenarios[i] = scCalc
 	}

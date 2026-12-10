@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type { PivotCell, PivotRequest, PivotResult, YearOverviewItem } from '../types';
 import {
+  buildCurrencyOptions,
   categoryLabel,
   categoryTagClass,
   formatMoney,
@@ -11,10 +12,16 @@ import {
 interface PivotPageProps {
   years: YearOverviewItem[];
   activeYear: number | null;
+  refreshKey?: string;
   onToast: (msg: string) => void;
 }
 
-export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast }) => {
+export const PivotPage: React.FC<PivotPageProps> = ({
+  years,
+  activeYear,
+  refreshKey,
+  onToast,
+}) => {
   const [req, setReq] = useState<PivotRequest>(() => ({
     metric: 'asset',
     row_dim: 'platform',
@@ -67,16 +74,17 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
     return () => {
       mounted = false;
     };
-  }, [req]);
+  }, [req, refreshKey]);
 
   const applyPreset = (preset: 'platform_category' | 'category_year') => {
     if (preset === 'platform_category') {
+      const targetYear = activeYear ?? fallbackYear;
       setReq({
         metric: 'asset',
         row_dim: 'platform',
         col_dim: 'category',
         value_mode: 'converted',
-        years: activeYear ? [activeYear] : years.map((y) => y.year),
+        years: targetYear ? [targetYear] : [],
       });
     } else {
       setReq({
@@ -163,7 +171,28 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
   };
 
   const unitLabel =
-    req.value_mode === 'original' ? '原币' : result?.report_currency || 'CNY';
+    req.value_mode === 'original'
+      ? '原币'
+      : result?.mixed_currency_note
+        ? '各年报告币种'
+        : result?.report_currency || 'CNY';
+
+  const rowDimHeaderLabel =
+    req.metric === 'cashflow'
+      ? req.row_dim === 'category'
+        ? '收支分类'
+        : req.row_dim === 'account'
+          ? '项目名称'
+          : '收支方向'
+      : req.row_dim === 'platform'
+        ? '平台'
+        : req.row_dim === 'account'
+          ? '账户'
+          : req.row_dim === 'market'
+            ? '市场'
+            : '类别';
+
+  const targetCurrencyOptions = buildCurrencyOptions(...years.map((y) => y.report_currency));
 
   return (
     <div>
@@ -228,15 +257,25 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
           <label>行维度</label>
           <select
             className="select"
-            value={req.row_dim}
+            value={req.metric === 'cashflow' && req.row_dim === 'market' ? 'platform' : req.row_dim}
             onChange={(e) =>
               setReq((p) => ({ ...p, row_dim: e.target.value as PivotRequest['row_dim'] }))
             }
           >
-            <option value="platform">平台</option>
-            <option value="account">账户</option>
-            <option value="category">资产类别</option>
-            <option value="market">市场</option>
+            {req.metric === 'cashflow' ? (
+              <>
+                <option value="platform">收支方向</option>
+                <option value="category">收支分类</option>
+                <option value="account">项目名称</option>
+              </>
+            ) : (
+              <>
+                <option value="platform">平台</option>
+                <option value="account">账户</option>
+                <option value="category">资产类别</option>
+                <option value="market">市场</option>
+              </>
+            )}
           </select>
         </div>
 
@@ -282,6 +321,29 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
           </select>
         </div>
 
+        {req.value_mode === 'converted' && (
+          <div className="field" style={{ minWidth: 122 }}>
+            <label>目标币种</label>
+            <select
+              className="select"
+              value={req.report_currency || ''}
+              onChange={(e) =>
+                setReq((p) => ({
+                  ...p,
+                  report_currency: e.target.value || undefined,
+                }))
+              }
+            >
+              <option value="">自动（按各年）</option>
+              {targetCurrencyOptions.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
         {years.length > 0 && (
           <div className="field">
             <label>
@@ -309,6 +371,12 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
       {result?.no_cross_year_note && (
         <div className="notice-strip">
           <div className="notice-text">{result.no_cross_year_note}</div>
+        </div>
+      )}
+
+      {result?.mixed_currency_note && (
+        <div className="notice-strip warn">
+          <div className="notice-text">{result.mixed_currency_note}</div>
         </div>
       )}
 
@@ -341,15 +409,7 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
             <table className="ledger-table pivot-table">
               <thead>
                 <tr>
-                  <th>
-                    {req.row_dim === 'platform'
-                      ? '平台'
-                      : req.row_dim === 'account'
-                        ? '账户'
-                        : req.row_dim === 'market'
-                          ? '市场'
-                          : '类别'}
-                  </th>
+                  <th>{rowDimHeaderLabel}</th>
                   {result.columns.map((col) => (
                     <th key={col.key} className="num">
                       {col.label}
@@ -364,7 +424,7 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
                 {result.rows.map((row) => (
                   <tr key={row.key}>
                     <td style={{ fontWeight: 600 }}>
-                      {req.row_dim === 'category' ? (
+                      {req.row_dim === 'category' && req.metric !== 'cashflow' ? (
                         <span className={categoryTagClass(row.key)}>{row.label}</span>
                       ) : (
                         row.label
@@ -509,11 +569,16 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
                   <th>类别与状态</th>
                   <th>估值日</th>
                   <th className="num">原币金额</th>
-                  <th className="num">折算 ({result?.report_currency || 'CNY'})</th>
+                  <th className="num">
+                    折算 ({selectedDrill.cell.currency || result?.report_currency || 'CNY'})
+                  </th>
                 </tr>
               </thead>
               <tbody>
-                {selectedDrill.cell.items?.map((it) => (
+                {selectedDrill.cell.items?.map((it) => {
+                  const drillConvCurr =
+                    selectedDrill.cell.currency || result?.report_currency || 'CNY';
+                  return (
                   <tr key={`${it.year}-${it.id}`}>
                     <td className="num-inline">{it.year}</td>
                     <td>
@@ -547,8 +612,8 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
                         <span className="tag tag-warn">缺汇率</span>
                       ) : (
                         <>
-                          {formatMoney(it.converted_minor, result?.report_currency || 'CNY')}
-                          {it.fx_rate_micro && it.currency !== (result?.report_currency || 'CNY') && (
+                          {formatMoney(it.converted_minor, drillConvCurr)}
+                          {it.fx_rate_micro && it.currency !== drillConvCurr && (
                             <div className="muted" style={{ fontSize: 11 }}>
                               @{formatRateMicro(it.fx_rate_micro)}
                             </div>
@@ -557,7 +622,8 @@ export const PivotPage: React.FC<PivotPageProps> = ({ years, activeYear, onToast
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

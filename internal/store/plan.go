@@ -4,10 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	"lazyfin/internal/review"
 )
+
+func planCustomizedKey(baseYear int) string {
+	return fmt.Sprintf("plan_customized_%d", baseYear)
+}
 
 // PlanUpdateInput captures user modifications to next-year budget assumptions and scenarios.
 type PlanUpdateInput struct {
@@ -21,11 +26,38 @@ type PlanUpdateInput struct {
 	OneOffExpenseMinor      *int64                `json:"one_off_expense_minor,omitempty"`
 	IncomeStressDropMinor   *int64                `json:"income_stress_drop_minor,omitempty"`
 	SelectedScenarioID      *string               `json:"selected_scenario_id,omitempty"`
+	ClearSelectedScenario   bool                  `json:"clear_selected_scenario,omitempty"`
 	DecisionReason          *string               `json:"decision_reason,omitempty"`
 	AgentPreferenceNote     *string               `json:"agent_preference_note,omitempty"`
 	MarkSaved               bool                  `json:"mark_saved,omitempty"`
 	SyncOpeningCashFromBase bool                  `json:"sync_opening_cash_from_base,omitempty"`
 	Scenarios               []review.PlanScenario `json:"scenarios,omitempty"`
+}
+
+// GetPlanIfExists returns a read-only computed plan if one has already been created for baseYear,
+// returning (nil, nil) if none exists yet (without side-effect creation).
+func (s *Store) GetPlanIfExists(ctx context.Context, baseYear int) (*review.PlanCalculation, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	plan, err := s.getPlanByBaseYearLocked(ctx, baseYear)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	arch, err := s.getArchiveLocked(ctx, baseYear)
+	if err != nil {
+		return nil, err
+	}
+	ds, err := s.loadDatasetLocked(ctx, arch, arch.CurrentVersionID)
+	if err != nil {
+		return nil, err
+	}
+	baseSum, _, _ := review.ComputeYearSummary(ds.Version, ds.Balances, ds.Cashflows, ds.FXRates, nil, nil, nil)
+	calc := review.ComputePlan(plan, baseSum)
+	return &calc, nil
 }
 
 // GetOrCreatePlan loads the next-year plan for baseYear (creating defaults if none exists)
@@ -67,6 +99,9 @@ func (s *Store) GetOrCreatePlan(ctx context.Context, baseYear int) (review.PlanC
 		s.mu.Unlock()
 		return review.PlanCalculation{}, err
 	} else {
+		var custVal string
+		customized := s.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, planCustomizedKey(baseYear)).Scan(&custVal) == nil && custVal == "1"
+
 		// If plan hasn't been saved yet, keep unsupplied defaults aligned with the latest base snapshot.
 		needUpdate := false
 		if !plan.OpeningCashOverridden && plan.SavedAt == nil && (plan.OpeningCashMinor != openingDefault || plan.BaseVersionID != ds.Version.ID || plan.ReportCurrency != ds.Version.ReportCurrency) {
@@ -75,22 +110,22 @@ func (s *Store) GetOrCreatePlan(ctx context.Context, baseYear int) (review.PlanC
 			plan.ReportCurrency = ds.Version.ReportCurrency
 			needUpdate = true
 		}
-		if plan.SavedAt == nil && plan.ExpectedIncomeMinor == nil && baseSum.Savings.TotalIncomeMinor > 0 {
+		if plan.SavedAt == nil && !customized && plan.ExpectedIncomeMinor == nil && baseSum.Savings.TotalIncomeMinor > 0 {
 			v := baseSum.Savings.TotalIncomeMinor
 			plan.ExpectedIncomeMinor = &v
 			needUpdate = true
 		}
-		if plan.SavedAt == nil && plan.LivingAndInsuranceMinor == nil && livingDefault != nil {
+		if plan.SavedAt == nil && !customized && plan.LivingAndInsuranceMinor == nil && livingDefault != nil {
 			v := *livingDefault
 			plan.LivingAndInsuranceMinor = &v
 			needUpdate = true
 		}
-		if plan.SavedAt == nil && plan.RegularDebtServiceMinor == 0 && debtDefault > 0 {
+		if plan.SavedAt == nil && !customized && plan.RegularDebtServiceMinor == 0 && debtDefault > 0 {
 			plan.RegularDebtServiceMinor = debtDefault
 			needUpdate = true
 		}
 		if needUpdate {
-			now := nowISO()
+			now := s.nowISO()
 			var expInc, livExp any
 			if plan.ExpectedIncomeMinor != nil {
 				expInc = *plan.ExpectedIncomeMinor
@@ -107,8 +142,29 @@ func (s *Store) GetOrCreatePlan(ctx context.Context, baseYear int) (review.PlanC
 			`, plan.OpeningCashMinor, plan.BaseVersionID, plan.ReportCurrency,
 				expInc, livExp, plan.RegularDebtServiceMinor, now, plan.ID)
 		}
-		// If base year now has liabilities and no early_repay scenario exists yet, offer one automatically
-		if baseSum.TotalLiabilitiesMinor > 0 && !hasPreset(plan.Scenarios, review.PlanPresetEarlyRepay) {
+		// Regenerate default scenarios if wiped (e.g. after report currency change on an unsaved plan)
+		if len(plan.Scenarios) == 0 {
+			tx, txErr := s.db.BeginTx(ctx, nil)
+			if txErr == nil {
+				defaults := buildDefaultScenarios(plan.ID, ds.Version.ReportCurrency, baseSum, plan.ExpectedIncomeMinor, plan.LivingAndInsuranceMinor, plan.RegularDebtServiceMinor)
+				ok := true
+				for _, sc := range defaults {
+					if _, iErr := tx.ExecContext(ctx, `
+						INSERT INTO plan_scenarios(id, plan_id, preset_key, name, new_investment_minor, extra_debt_repay_minor, notes, sort_order)
+						VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+					`, sc.ID, sc.PlanID, sc.PresetKey, sc.Name, sc.NewInvestmentMinor, sc.ExtraDebtRepayMinor, sc.Notes, sc.SortOrder); iErr != nil {
+						ok = false
+						break
+					}
+				}
+				if ok && tx.Commit() == nil {
+					plan.Scenarios = defaults
+				} else {
+					_ = tx.Rollback()
+				}
+			}
+		} else if plan.SavedAt == nil && !customized && baseSum.TotalLiabilitiesMinor > 0 && !hasPreset(plan.Scenarios, review.PlanPresetEarlyRepay) {
+			// If base year now has liabilities and user has not customized/saved scenarios yet, offer early_repay once
 			sc := review.PlanScenario{
 				ID:                  newID(),
 				PlanID:              plan.ID,
@@ -158,9 +214,24 @@ func (s *Store) UpdatePlan(ctx context.Context, baseYear int, in PlanUpdateInput
 		s.mu.Unlock()
 		return review.PlanCalculation{}, err
 	}
-	bals, _ := listBalancesTx(ctx, tx, ver.ID)
-	cfs, _ := listCashflowsTx(ctx, tx, ver.ID)
-	fxs, _ := listFXRatesTx(ctx, tx, ver.ID)
+	bals, err := listBalancesTx(ctx, tx, ver.ID)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return review.PlanCalculation{}, err
+	}
+	cfs, err := listCashflowsTx(ctx, tx, ver.ID)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return review.PlanCalculation{}, err
+	}
+	fxs, err := listFXRatesTx(ctx, tx, ver.ID)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return review.PlanCalculation{}, err
+	}
 	baseSum, _, _ := review.ComputeYearSummary(ver, bals, cfs, fxs, nil, nil, nil)
 
 	plan, err := getPlanByBaseYearQuery(ctx, tx, baseYear)
@@ -170,7 +241,46 @@ func (s *Store) UpdatePlan(ctx context.Context, baseYear int, in PlanUpdateInput
 		return review.PlanCalculation{}, err
 	}
 
-	now := nowISO()
+	// Non-negative validation on plan budget & scenario outflows
+	if in.ExpectedIncomeMinor != nil && *in.ExpectedIncomeMinor < 0 {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return review.PlanCalculation{}, fmt.Errorf("%w: 预计收入不能为负数", ErrInvalidOperation)
+	}
+	if in.LivingAndInsuranceMinor != nil && *in.LivingAndInsuranceMinor < 0 {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return review.PlanCalculation{}, fmt.Errorf("%w: 生活及保费支出不能为负数", ErrInvalidOperation)
+	}
+	if in.RegularDebtServiceMinor != nil && *in.RegularDebtServiceMinor < 0 {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return review.PlanCalculation{}, fmt.Errorf("%w: 常规还贷不能为负数", ErrInvalidOperation)
+	}
+	if in.OneOffExpenseMinor != nil && *in.OneOffExpenseMinor < 0 {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return review.PlanCalculation{}, fmt.Errorf("%w: 一次性支出不能为负数", ErrInvalidOperation)
+	}
+	if in.IncomeStressDropMinor != nil && *in.IncomeStressDropMinor < 0 {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return review.PlanCalculation{}, fmt.Errorf("%w: 压力减收金额不能为负数", ErrInvalidOperation)
+	}
+	for _, sc := range in.Scenarios {
+		if sc.NewInvestmentMinor < 0 || sc.ExtraDebtRepayMinor < 0 {
+			_ = tx.Rollback()
+			s.mu.Unlock()
+			return review.PlanCalculation{}, fmt.Errorf("%w: 方案的新增投资与额外还本不能为负数", ErrInvalidOperation)
+		}
+		if sc.OneOffOverrideMinor != nil && *sc.OneOffOverrideMinor < 0 {
+			_ = tx.Rollback()
+			s.mu.Unlock()
+			return review.PlanCalculation{}, fmt.Errorf("%w: 方案的一次性支出覆盖不能为负数", ErrInvalidOperation)
+		}
+	}
+
+	now := s.nowISO()
 	if in.SyncOpeningCashFromBase {
 		plan.OpeningCashMinor = effectiveOpeningCash(baseSum)
 		plan.OpeningCashOverridden = false
@@ -205,7 +315,9 @@ func (s *Store) UpdatePlan(ctx context.Context, baseYear int, in PlanUpdateInput
 	if in.IncomeStressDropMinor != nil {
 		plan.IncomeStressDropMinor = *in.IncomeStressDropMinor
 	}
-	if in.SelectedScenarioID != nil {
+	if in.ClearSelectedScenario {
+		plan.SelectedScenarioID = nil
+	} else if in.SelectedScenarioID != nil {
 		sid := strings.TrimSpace(*in.SelectedScenarioID)
 		if sid == "" {
 			plan.SelectedScenarioID = nil
@@ -223,6 +335,72 @@ func (s *Store) UpdatePlan(ctx context.Context, baseYear int, in PlanUpdateInput
 		saved := now
 		plan.SavedAt = &saved
 		plan.BaseVersionID = ver.ID
+	}
+
+	if len(in.Scenarios) > 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM plan_scenarios WHERE plan_id = ?`, plan.ID); err != nil {
+			_ = tx.Rollback()
+			s.mu.Unlock()
+			return review.PlanCalculation{}, err
+		}
+		updatedScenarios := make([]review.PlanScenario, 0, len(in.Scenarios))
+		idRemap := make(map[string]string, len(in.Scenarios))
+		for idx, sc := range in.Scenarios {
+			origID := strings.TrimSpace(sc.ID)
+			scID := origID
+			if scID == "" || strings.HasPrefix(scID, "tmp-") {
+				scID = newID()
+			}
+			if origID != "" {
+				idRemap[origID] = scID
+			}
+			preset := sc.PresetKey
+			if preset == "" {
+				preset = review.PlanPresetCustom
+			}
+			name := strings.TrimSpace(sc.Name)
+			if name == "" {
+				name = "自定义方案"
+			}
+			var oneOff any = nil
+			if sc.OneOffOverrideMinor != nil {
+				oneOff = *sc.OneOffOverrideMinor
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO plan_scenarios(id, plan_id, preset_key, name, new_investment_minor, extra_debt_repay_minor, one_off_override_minor, notes, sort_order)
+				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, scID, plan.ID, preset, name, sc.NewInvestmentMinor, sc.ExtraDebtRepayMinor, oneOff, sc.Notes, idx); err != nil {
+				_ = tx.Rollback()
+				s.mu.Unlock()
+				return review.PlanCalculation{}, err
+			}
+			sc.ID = scID
+			sc.PlanID = plan.ID
+			sc.PresetKey = preset
+			sc.Name = name
+			sc.SortOrder = idx
+			updatedScenarios = append(updatedScenarios, sc)
+		}
+		plan.Scenarios = updatedScenarios
+		if plan.SelectedScenarioID != nil {
+			if remapped, ok := idRemap[*plan.SelectedScenarioID]; ok {
+				plan.SelectedScenarioID = &remapped
+			}
+		}
+	}
+
+	// Ensure selected_scenario_id always refers to an existing scenario of this plan (never dangling)
+	if plan.SelectedScenarioID != nil {
+		valid := false
+		for _, sc := range plan.Scenarios {
+			if sc.ID == *plan.SelectedScenarioID {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			plan.SelectedScenarioID = nil
+		}
 	}
 
 	var expInc, livExp, selID, savedAt any
@@ -255,46 +433,13 @@ func (s *Store) UpdatePlan(ctx context.Context, baseYear int, in PlanUpdateInput
 		return review.PlanCalculation{}, err
 	}
 
-	if len(in.Scenarios) > 0 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM plan_scenarios WHERE plan_id = ?`, plan.ID); err != nil {
-			_ = tx.Rollback()
-			s.mu.Unlock()
-			return review.PlanCalculation{}, err
-		}
-		updatedScenarios := make([]review.PlanScenario, 0, len(in.Scenarios))
-		for idx, sc := range in.Scenarios {
-			scID := strings.TrimSpace(sc.ID)
-			if scID == "" {
-				scID = newID()
-			}
-			preset := sc.PresetKey
-			if preset == "" {
-				preset = review.PlanPresetCustom
-			}
-			name := strings.TrimSpace(sc.Name)
-			if name == "" {
-				name = "自定义方案"
-			}
-			var oneOff any = nil
-			if sc.OneOffOverrideMinor != nil {
-				oneOff = *sc.OneOffOverrideMinor
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO plan_scenarios(id, plan_id, preset_key, name, new_investment_minor, extra_debt_repay_minor, one_off_override_minor, notes, sort_order)
-				VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, scID, plan.ID, preset, name, sc.NewInvestmentMinor, sc.ExtraDebtRepayMinor, oneOff, sc.Notes, idx); err != nil {
-				_ = tx.Rollback()
-				s.mu.Unlock()
-				return review.PlanCalculation{}, err
-			}
-			sc.ID = scID
-			sc.PlanID = plan.ID
-			sc.PresetKey = preset
-			sc.Name = name
-			sc.SortOrder = idx
-			updatedScenarios = append(updatedScenarios, sc)
-		}
-		plan.Scenarios = updatedScenarios
+	// Mark plan as user-customized when user edits assumptions or scenarios (not pure opening-cash sync)
+	if !in.SyncOpeningCashFromBase || in.ExpectedIncomeMinor != nil || in.ClearExpectedIncome ||
+		in.LivingAndInsuranceMinor != nil || in.ClearLivingExpense || len(in.Scenarios) > 0 || in.MarkSaved {
+		_, _ = tx.ExecContext(ctx, `
+			INSERT INTO app_settings(key, value, updated_at) VALUES(?, '1', ?)
+			ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at
+		`, planCustomizedKey(baseYear), now)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -438,7 +583,22 @@ func createDefaultPlanTx(ctx context.Context, tx *sql.Tx, ver review.ArchiveVers
 	}
 
 	// Sensible currency-aware default investment amounts
-	baseInvest := defaultInvestMinor(ver.ReportCurrency, baseSum, plan.ExpectedIncomeMinor, plan.LivingAndInsuranceMinor, plan.RegularDebtServiceMinor)
+	scenarios := buildDefaultScenarios(planID, ver.ReportCurrency, baseSum, plan.ExpectedIncomeMinor, plan.LivingAndInsuranceMinor, plan.RegularDebtServiceMinor)
+
+	for _, sc := range scenarios {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO plan_scenarios(id, plan_id, preset_key, name, new_investment_minor, extra_debt_repay_minor, notes, sort_order)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+		`, sc.ID, sc.PlanID, sc.PresetKey, sc.Name, sc.NewInvestmentMinor, sc.ExtraDebtRepayMinor, sc.Notes, sc.SortOrder); err != nil {
+			return review.NextYearPlan{}, err
+		}
+	}
+	plan.Scenarios = scenarios
+	return plan, nil
+}
+
+func buildDefaultScenarios(planID, currency string, baseSum review.YearSummary, expIncome, livExp *int64, regDebt int64) []review.PlanScenario {
+	baseInvest := defaultInvestMinor(currency, baseSum, expIncome, livExp, regDebt)
 	lowInvest := baseInvest / 3
 	highInvest := (baseInvest * 3) / 2
 
@@ -479,22 +639,12 @@ func createDefaultPlanTx(ctx context.Context, tx *sql.Tx, ver review.ArchiveVers
 			PresetKey:           review.PlanPresetEarlyRepay,
 			Name:                "提前还款",
 			NewInvestmentMinor:  baseInvest,
-			ExtraDebtRepayMinor: defaultExtraRepayMinor(ver.ReportCurrency, baseSum.TotalLiabilitiesMinor),
+			ExtraDebtRepayMinor: defaultExtraRepayMinor(currency, baseSum.TotalLiabilitiesMinor),
 			Notes:               "在保持部分配置的同时提前归还贷款本金",
 			SortOrder:           3,
 		})
 	}
-
-	for _, sc := range scenarios {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO plan_scenarios(id, plan_id, preset_key, name, new_investment_minor, extra_debt_repay_minor, notes, sort_order)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-		`, sc.ID, sc.PlanID, sc.PresetKey, sc.Name, sc.NewInvestmentMinor, sc.ExtraDebtRepayMinor, sc.Notes, sc.SortOrder); err != nil {
-			return review.NextYearPlan{}, err
-		}
-	}
-	plan.Scenarios = scenarios
-	return plan, nil
+	return scenarios
 }
 
 func (s *Store) getPlanByBaseYearLocked(ctx context.Context, baseYear int) (review.NextYearPlan, error) {

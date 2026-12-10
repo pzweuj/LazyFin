@@ -107,10 +107,11 @@ func TeamConfigFromEnv() TeamConfig {
 }
 
 // TeamConfigFromStore converts a persisted store record to a runtime TeamConfig.
+// A zero TimeoutSeconds is preserved as 0 so MergeTeamConfig can inherit environment fallback cleanly.
 func TeamConfigFromStore(rec store.LLMTeamConfigRecord) TeamConfig {
-	timeout := rec.TimeoutSeconds
-	if timeout < 5 || timeout > 300 {
-		timeout = 60
+	var timeout time.Duration
+	if rec.TimeoutSeconds >= 5 && rec.TimeoutSeconds <= 300 {
+		timeout = time.Duration(rec.TimeoutSeconds) * time.Second
 	}
 	toAgent := func(role string, r store.AgentModelRecord) AgentConfig {
 		return AgentConfig{
@@ -126,8 +127,59 @@ func TeamConfigFromStore(rec store.LLMTeamConfigRecord) TeamConfig {
 		Pro:      toAgent(store.AgentRolePro, rec.Pro),
 		Con:      toAgent(store.AgentRoleCon, rec.Con),
 		Decision: toAgent(store.AgentRoleDecision, rec.Decision),
-		Timeout:  time.Duration(timeout) * time.Second,
+		Timeout:  timeout,
 	}
+}
+
+// MergeTeamConfig overlays persisted DB settings onto environment defaults at field/role granularity.
+// Editing a prompt or timeout in the UI will never wipe out env-configured endpoints/keys,
+// and switching a role to a different endpoint in the DB will never carry over an env API key from another host.
+func MergeTeamConfig(base, override TeamConfig) TeamConfig {
+	mergeRole := func(b, o AgentConfig) AgentConfig {
+		out := b
+		if out.Role == "" {
+			out.Role = o.Role
+		}
+		oEp := strings.TrimRight(strings.TrimSpace(o.Endpoint), "/")
+		bEp := strings.TrimRight(strings.TrimSpace(b.Endpoint), "/")
+		endpointSwitched := oEp != "" && bEp != "" && !sameBaseEndpoint(oEp, bEp)
+
+		if oEp != "" {
+			out.Endpoint = oEp
+			out.APIType = store.NormalizeAPIType(o.APIType)
+		} else if o.Model != "" && o.APIType != "" {
+			out.APIType = store.NormalizeAPIType(o.APIType)
+		}
+		if strings.TrimSpace(o.Model) != "" {
+			out.Model = strings.TrimSpace(o.Model)
+		}
+		if strings.TrimSpace(o.APIKey) != "" {
+			out.APIKey = strings.TrimSpace(o.APIKey)
+		} else if endpointSwitched {
+			out.APIKey = ""
+		}
+		if strings.TrimSpace(o.SystemPrompt) != "" {
+			out.SystemPrompt = strings.TrimSpace(o.SystemPrompt)
+		}
+		if out.APIType == "" {
+			out.APIType = store.APITypeChat
+		}
+		return out
+	}
+
+	out := TeamConfig{
+		Pro:      mergeRole(base.Pro, override.Pro),
+		Con:      mergeRole(base.Con, override.Con),
+		Decision: mergeRole(base.Decision, override.Decision),
+		Timeout:  base.Timeout,
+	}
+	if override.Timeout > 0 {
+		out.Timeout = override.Timeout
+	}
+	if out.Timeout <= 0 {
+		out.Timeout = 60 * time.Second
+	}
+	return out
 }
 
 // HasAnyConfig reports whether any role has at least one setting configured.
@@ -241,6 +293,9 @@ func sameBaseEndpoint(a, b string) bool {
 
 func normalizeEndpointBase(raw string) string {
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if idx := strings.Index(s, "?"); idx >= 0 {
+		s = strings.TrimRight(s[:idx], "/")
+	}
 	for _, suffix := range []string{"/chat/completions", "/responses"} {
 		if strings.HasSuffix(strings.ToLower(s), suffix) {
 			s = strings.TrimRight(s[:len(s)-len(suffix)], "/")
@@ -399,11 +454,17 @@ type CompactSummaryRef struct {
 	TotalLiabilities string   `json:"total_liabilities"`
 	NetWorth         string   `json:"net_worth"`
 	ConfirmedCash    string   `json:"confirmed_cash"`
+	TotalIncome      string   `json:"total_income,omitempty"`
+	TotalExpense     string   `json:"total_expense,omitempty"`
+	DerivedSavings   string   `json:"derived_savings,omitempty"`
 	IsPartial        bool     `json:"is_partial"`
 	EstimatedCount   int      `json:"estimated_count"`
 	MissingFX        []string `json:"missing_fx,omitempty"`
 	Categories       []string `json:"categories,omitempty"`
 	YoYNote          string   `json:"yoy_note,omitempty"`
+	PriorPlanNote    string   `json:"prior_plan_note,omitempty"`
+	NextYearPlanNote string   `json:"next_year_plan_note,omitempty"`
+	Notes            string   `json:"notes,omitempty"`
 }
 
 // CompactHistoryTurn passes recent dialogue history with the decision role for multi-turn continuity.
@@ -417,6 +478,7 @@ type CompactHistoryTurn struct {
 type CompactBalanceRef struct {
 	ItemID          string `json:"item_id"`
 	AccountID       string `json:"account_id"`
+	ParentItemID    string `json:"parent_item_id,omitempty"`
 	DisplayName     string `json:"display_name"`
 	Platform        string `json:"platform,omitempty"`
 	ItemType        string `json:"item_type"`
@@ -427,6 +489,7 @@ type CompactBalanceRef struct {
 	ValuationDate   string `json:"valuation_date"`
 	CarriedFromYear *int   `json:"carried_from_year,omitempty"`
 	Confirmed       bool   `json:"confirmed"`
+	IncludeInTotal  bool   `json:"include_in_total"`
 }
 
 // CompactCashflowRef is the minimal existing cashflow context sent to prevent duplicates and link sub-items.
@@ -518,11 +581,25 @@ type Client struct {
 	httpClient     *http.Client
 }
 
+func newSafeHTTPClient() *http.Client {
+	return &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("too many redirects")
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				return fmt.Errorf("blocked cross-host redirect to %s", req.URL.Host)
+			}
+			return nil
+		},
+	}
+}
+
 // NewClient constructs a team client from static TeamConfig.
 func NewClient(cfg TeamConfig) *Client {
 	return &Client{
 		cfg:        cfg,
-		httpClient: &http.Client{},
+		httpClient: newSafeHTTPClient(),
 	}
 }
 
@@ -531,7 +608,7 @@ func NewDynamicClient(fallback TeamConfig, provider func(context.Context) TeamCo
 	return &Client{
 		cfg:            fallback,
 		configProvider: provider,
-		httpClient:     &http.Client{},
+		httpClient:     newSafeHTTPClient(),
 	}
 }
 
@@ -539,8 +616,8 @@ func (c *Client) effectiveConfig(ctx context.Context) TeamConfig {
 	tc := c.cfg
 	if c.configProvider != nil {
 		dyn := c.configProvider(ctx)
-		if dyn.HasAnyConfig() {
-			tc = dyn
+		if dyn.HasAnyConfig() || dyn.Timeout > 0 {
+			tc = MergeTeamConfig(c.cfg, dyn)
 		}
 	}
 	if tc.Timeout <= 0 {
@@ -620,13 +697,23 @@ func (c *Client) TestConnection(ctx context.Context, role string) TestResult {
 	}
 }
 
+// TurnOptions controls optional per-turn execution behavior.
+type TurnOptions struct {
+	FastMode bool // If true, skip Pro/Con roundtable and go directly to Decision for rapid bookkeeping or clarifying replies.
+}
+
 // Extract runs a full turn-by-turn team discussion synchronously (Pro -> Con -> Decision) and returns the proposal.
 func (c *Client) Extract(ctx context.Context, userMessage string, ec ExtractContext) (DraftProposal, error) {
-	return c.RunTeamTurn(ctx, userMessage, ec, nil)
+	return c.RunTeamTurnWithOptions(ctx, userMessage, ec, TurnOptions{}, nil)
 }
 
 // RunTeamTurn runs the 3-role team sequentially (Pro -> Con -> Decision), optionally emitting live events for SSE streaming.
 func (c *Client) RunTeamTurn(ctx context.Context, userMessage string, ec ExtractContext, emit func(TeamEvent)) (DraftProposal, error) {
+	return c.RunTeamTurnWithOptions(ctx, userMessage, ec, TurnOptions{}, emit)
+}
+
+// RunTeamTurnWithOptions runs either the full Pro -> Con -> Decision roundtable or Decision-only fast mode.
+func (c *Client) RunTeamTurnWithOptions(ctx context.Context, userMessage string, ec ExtractContext, opts TurnOptions, emit func(TeamEvent)) (DraftProposal, error) {
 	tc := c.effectiveConfig(ctx)
 	decCfg, _ := tc.ResolveRole(store.AgentRoleDecision)
 	if !decCfg.IsConfigured() {
@@ -643,92 +730,95 @@ func (c *Client) RunTeamTurn(ctx context.Context, userMessage string, ec Extract
 
 	teamMessages := make([]RoleMessage, 0, 3)
 	var extraWarnings []string
+	var proMsg, conMsg RoleMessage
 
-	// --- Turn 1: Pro (正方) ---
-	proMeta := GetRoleMeta(store.AgentRolePro)
-	if emit != nil {
-		emit(TeamEvent{
-			Type:    "role_start",
+	if !opts.FastMode {
+		// --- Turn 1: Pro (正方) ---
+		proMeta := GetRoleMeta(store.AgentRolePro)
+		if emit != nil {
+			emit(TeamEvent{
+				Type:    "role_start",
+				Role:    proMeta.Role,
+				Name:    proMeta.Name,
+				Stance:  proMeta.Stance,
+				Model:   proCfg.Model,
+				APIType: proCfg.APIType,
+			})
+		}
+		proStart := time.Now()
+		proMsg = RoleMessage{
 			Role:    proMeta.Role,
 			Name:    proMeta.Name,
 			Stance:  proMeta.Stance,
 			Model:   proCfg.Model,
 			APIType: proCfg.APIType,
-		})
-	}
-	proStart := time.Now()
-	proMsg := RoleMessage{
-		Role:    proMeta.Role,
-		Name:    proMeta.Name,
-		Stance:  proMeta.Stance,
-		Model:   proCfg.Model,
-		APIType: proCfg.APIType,
-	}
-	if !proCfg.IsConfigured() {
-		proMsg.Error = "未配置模型端点"
-		extraWarnings = append(extraWarnings, "正方角色尚未配置可用模型端点，本轮已跳过其发言。")
-	} else {
-		proUserPrompt := fmt.Sprintf("当前复盘上下文（JSON）：\n%s\n\n用户本轮输入：\n%s\n\n请以「正方」立场发表简明观点。", string(contextJSON), userMessage)
-		proText, err := c.callModel(ctx, proCfg, tc.Timeout, proCfg.EffectivePrompt(), proUserPrompt, false, 0)
-		proMsg.DurationMS = time.Since(proStart).Milliseconds()
-		if err != nil {
-			proMsg.Error = formatFriendlyRoleError(proMeta.Name, err).Error()
-			extraWarnings = append(extraWarnings, proMsg.Error)
-		} else {
-			proMsg.Content = strings.TrimSpace(proText)
 		}
-	}
-	teamMessages = append(teamMessages, proMsg)
-	if emit != nil {
-		cp := proMsg
-		emit(TeamEvent{Type: "role_message", Role: cp.Role, Name: cp.Name, Stance: cp.Stance, Model: cp.Model, APIType: cp.APIType, Message: &cp})
-	}
+		if !proCfg.IsConfigured() {
+			proMsg.Error = "未配置模型端点"
+			extraWarnings = append(extraWarnings, "正方角色尚未配置可用模型端点，本轮已跳过其发言。")
+		} else {
+			proUserPrompt := fmt.Sprintf("当前复盘上下文（JSON）：\n%s\n\n用户本轮输入：\n%s\n\n请以「正方」立场发表简明观点。", string(contextJSON), userMessage)
+			proText, err := c.callModel(ctx, proCfg, tc.Timeout, proCfg.EffectivePrompt(), proUserPrompt, false, 0)
+			proMsg.DurationMS = time.Since(proStart).Milliseconds()
+			if err != nil {
+				proMsg.Error = formatFriendlyRoleError(proMeta.Name, err).Error()
+				extraWarnings = append(extraWarnings, proMsg.Error)
+			} else {
+				proMsg.Content = strings.TrimSpace(proText)
+			}
+		}
+		teamMessages = append(teamMessages, proMsg)
+		if emit != nil {
+			cp := proMsg
+			emit(TeamEvent{Type: "role_message", Role: cp.Role, Name: cp.Name, Stance: cp.Stance, Model: cp.Model, APIType: cp.APIType, Message: &cp})
+		}
 
-	// --- Turn 2: Con (反方) ---
-	conMeta := GetRoleMeta(store.AgentRoleCon)
-	if emit != nil {
-		emit(TeamEvent{
-			Type:    "role_start",
+		// --- Turn 2: Con (反方) ---
+		conMeta := GetRoleMeta(store.AgentRoleCon)
+		if emit != nil {
+			emit(TeamEvent{
+				Type:    "role_start",
+				Role:    conMeta.Role,
+				Name:    conMeta.Name,
+				Stance:  conMeta.Stance,
+				Model:   conCfg.Model,
+				APIType: conCfg.APIType,
+			})
+		}
+		conStart := time.Now()
+		conMsg = RoleMessage{
 			Role:    conMeta.Role,
 			Name:    conMeta.Name,
 			Stance:  conMeta.Stance,
 			Model:   conCfg.Model,
 			APIType: conCfg.APIType,
-		})
-	}
-	conStart := time.Now()
-	conMsg := RoleMessage{
-		Role:    conMeta.Role,
-		Name:    conMeta.Name,
-		Stance:  conMeta.Stance,
-		Model:   conCfg.Model,
-		APIType: conCfg.APIType,
-	}
-	if !conCfg.IsConfigured() {
-		conMsg.Error = "未配置模型端点"
-		extraWarnings = append(extraWarnings, "反方角色尚未配置可用模型端点，本轮已跳过其发言。")
-	} else {
-		proSpeech := proMsg.Content
-		if proSpeech == "" {
-			proSpeech = "（正方本轮未能发言）"
 		}
-		conUserPrompt := fmt.Sprintf(
-			"当前复盘上下文（JSON）：\n%s\n\n用户本轮输入：\n%s\n\n【正方刚才的发言】：\n%s\n\n请以「反方」立场回应正方并指出风险、流动性与口径盲点。",
-			string(contextJSON), userMessage, proSpeech,
-		)
-		conText, err := c.callModel(ctx, conCfg, tc.Timeout, conCfg.EffectivePrompt(), conUserPrompt, false, 0)
-		conMsg.DurationMS = time.Since(conStart).Milliseconds()
-		if err != nil {
-			conMsg.Error = formatFriendlyRoleError(conMeta.Name, err).Error()
-			extraWarnings = append(extraWarnings, conMsg.Error)
+		if !conCfg.IsConfigured() {
+			conMsg.Error = "未配置模型端点"
+			extraWarnings = append(extraWarnings, "反方角色尚未配置可用模型端点，本轮已跳过其发言。")
 		} else {
-			conMsg.Content = strings.TrimSpace(conText)
+			proSpeech := proMsg.Content
+			if proSpeech == "" {
+				proSpeech = "（正方本轮未能发言）"
+			}
+			conUserPrompt := fmt.Sprintf(
+				"当前复盘上下文（JSON）：\n%s\n\n用户本轮输入：\n%s\n\n【正方刚才的发言】：\n%s\n\n请以「反方」立场回应正方并指出风险、流动性与口径盲点。",
+				string(contextJSON), userMessage, proSpeech,
+			)
+			conText, err := c.callModel(ctx, conCfg, tc.Timeout, conCfg.EffectivePrompt(), conUserPrompt, false, 0)
+			conMsg.DurationMS = time.Since(conStart).Milliseconds()
+			if err != nil {
+				conMsg.Error = formatFriendlyRoleError(conMeta.Name, err).Error()
+				extraWarnings = append(extraWarnings, conMsg.Error)
+			} else {
+				conMsg.Content = strings.TrimSpace(conText)
+			}
 		}
-	}
-	teamMessages = append(teamMessages, conMsg)
-	if emit != nil {
-		cp := conMsg
-		emit(TeamEvent{Type: "role_message", Role: cp.Role, Name: cp.Name, Stance: cp.Stance, Model: cp.Model, APIType: cp.APIType, Message: &cp})
+		teamMessages = append(teamMessages, conMsg)
+		if emit != nil {
+			cp := conMsg
+			emit(TeamEvent{Type: "role_message", Role: cp.Role, Name: cp.Name, Stance: cp.Stance, Model: cp.Model, APIType: cp.APIType, Message: &cp})
+		}
 	}
 
 	// --- Turn 3: Decision (决策角色总结 & 结构化草稿整理) ---
@@ -744,13 +834,21 @@ func (c *Client) RunTeamTurn(ctx context.Context, userMessage string, ec Extract
 		})
 	}
 	decStart := time.Now()
-	proSummary := firstNonEmpty(proMsg.Content, "（正方未发言）")
-	conSummary := firstNonEmpty(conMsg.Content, "（反方未发言）")
 	decSystemPrompt := decCfg.EffectivePrompt() + decisionOutputContract()
-	decUserPrompt := fmt.Sprintf(
-		"当前复盘上下文（JSON）：\n%s\n\n用户本轮输入：\n%s\n\n【正方发言】：\n%s\n\n【反方发言】：\n%s\n\n请综合正反方观点直接回复用户，并将用户提到的具体财务数据整理为 JSON 候选修改。",
-		string(contextJSON), userMessage, proSummary, conSummary,
-	)
+	var decUserPrompt string
+	if opts.FastMode {
+		decUserPrompt = fmt.Sprintf(
+			"当前复盘上下文（JSON）：\n%s\n\n用户本轮输入：\n%s\n\n（本轮为快速整理/澄清补全模式，已跳过正反方长篇辩论）请简明直接回复用户，并将用户提到的具体财务数据整理为 JSON 候选修改。",
+			string(contextJSON), userMessage,
+		)
+	} else {
+		proSummary := firstNonEmpty(proMsg.Content, "（正方未发言）")
+		conSummary := firstNonEmpty(conMsg.Content, "（反方未发言）")
+		decUserPrompt = fmt.Sprintf(
+			"当前复盘上下文（JSON）：\n%s\n\n用户本轮输入：\n%s\n\n【正方发言】：\n%s\n\n【反方发言】：\n%s\n\n请综合正反方观点直接回复用户，并将用户提到的具体财务数据整理为 JSON 候选修改。",
+			string(contextJSON), userMessage, proSummary, conSummary,
+		)
+	}
 
 	decContent, err := c.callModel(ctx, decCfg, tc.Timeout, decSystemPrompt, decUserPrompt, true, 0)
 	if err != nil {
@@ -833,8 +931,35 @@ type chatCallOptions struct {
 	mergeSystem     bool
 }
 
+func redactRoleErr(err error, apiKey string) error {
+	if err == nil {
+		return nil
+	}
+	var payloadErr *upstreamPayloadError
+	if errors.As(err, &payloadErr) {
+		return &upstreamPayloadError{Message: redactExactSecret(payloadErr.Message, apiKey)}
+	}
+	var statusErr *upstreamStatusError
+	if errors.As(err, &statusErr) {
+		return &upstreamStatusError{StatusCode: statusErr.StatusCode, Detail: redactExactSecret(statusErr.Detail, apiKey)}
+	}
+	return err
+}
+
 // callModel invokes strictly OpenAI-compatible chat (/chat/completions) or responses (/responses).
 func (c *Client) callModel(
+	ctx context.Context,
+	cfg AgentConfig,
+	timeout time.Duration,
+	systemPrompt, userPrompt string,
+	useJSONFormat bool,
+	pingMaxTokens int,
+) (string, error) {
+	text, err := c.callModelInner(ctx, cfg, timeout, systemPrompt, userPrompt, useJSONFormat, pingMaxTokens)
+	return text, redactRoleErr(err, cfg.APIKey)
+}
+
+func (c *Client) callModelInner(
 	ctx context.Context,
 	cfg AgentConfig,
 	timeout time.Duration,
@@ -909,9 +1034,7 @@ func isRetryableProtocolError(err error) bool {
 	if errors.As(err, &statusErr) {
 		switch statusErr.StatusCode {
 		case http.StatusBadRequest,
-			http.StatusUnprocessableEntity,
-			http.StatusInternalServerError,
-			http.StatusBadGateway:
+			http.StatusUnprocessableEntity:
 			return true
 		default:
 			return false
@@ -1339,10 +1462,18 @@ func (c *Client) postJSON(ctx context.Context, endpoint, apiKey string, timeout 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, "", &upstreamStatusError{
 			StatusCode: resp.StatusCode,
-			Detail:     extractUpstreamErrorDetail(bodyBytes),
+			Detail:     redactExactSecret(extractUpstreamErrorDetail(bodyBytes), apiKey),
 		}
 	}
 	return bodyBytes, resp.Header.Get("Content-Type"), nil
+}
+
+func redactExactSecret(detail, secret string) string {
+	s := strings.TrimSpace(secret)
+	if len(s) >= 6 && strings.Contains(detail, s) {
+		return strings.ReplaceAll(detail, s, "••••")
+	}
+	return detail
 }
 
 func extractJSONErrorMessage(bodyBytes []byte) string {
@@ -1551,13 +1682,18 @@ func ValidateAndBuildProposal(rawJSON string, ec ExtractContext) (DraftProposal,
 	for _, rop := range parsed.Operations {
 		switch rop.Kind {
 		case "upsert_balance":
-			cand, needsFX, summary, err := buildCandidateBalance(rop, ec, knownFX)
+			cand, missingCurrs, childWarnings, summary, err := buildCandidateBalance(rop, ec, knownFX)
 			if err != nil {
 				proposal.Warnings = append(proposal.Warnings, fmt.Sprintf("已跳过无效余额项「%s」：%v", rop.DisplayName, err))
 				continue
 			}
-			if needsFX != "" {
-				missingFXWarnings[needsFX] = true
+			proposal.Warnings = append(proposal.Warnings, childWarnings...)
+			needsFX := ""
+			for _, mc := range missingCurrs {
+				missingFXWarnings[mc] = true
+				if needsFX == "" {
+					needsFX = mc
+				}
 			}
 			proposal.Operations = append(proposal.Operations, store.CandidateOperation{
 				OpID:            uuid.NewString(),
@@ -1574,13 +1710,32 @@ func ValidateAndBuildProposal(rawJSON string, ec ExtractContext) (DraftProposal,
 			matchedAccID := strings.TrimSpace(rop.AccountID)
 			matchedItemID := strings.TrimSpace(rop.ItemID)
 			if matchedAccID == "" && matchedItemID == "" && name != "" {
+				// Prefer exact DisplayName match first; only fall back to substring/platform if uniquely unambiguous
 				for _, ref := range ec.ExistingBalances {
-					if strings.EqualFold(strings.TrimSpace(ref.DisplayName), name) ||
-						strings.Contains(strings.ToLower(ref.DisplayName), strings.ToLower(name)) ||
-						(ref.Platform != "" && strings.EqualFold(strings.TrimSpace(ref.Platform), name)) {
+					if strings.EqualFold(strings.TrimSpace(ref.DisplayName), name) {
 						matchedAccID = ref.AccountID
 						matchedItemID = ref.ItemID
 						break
+					}
+				}
+				if matchedAccID == "" && matchedItemID == "" {
+					var candidates []CompactBalanceRef
+					lowerName := strings.ToLower(name)
+					for _, ref := range ec.ExistingBalances {
+						if ref.ParentItemID != "" {
+							continue
+						}
+						if strings.Contains(strings.ToLower(ref.DisplayName), lowerName) ||
+							(ref.Platform != "" && strings.EqualFold(strings.TrimSpace(ref.Platform), name)) {
+							candidates = append(candidates, ref)
+						}
+					}
+					if len(candidates) == 1 {
+						matchedAccID = candidates[0].AccountID
+						matchedItemID = candidates[0].ItemID
+					} else if len(candidates) > 1 {
+						proposal.Warnings = append(proposal.Warnings, fmt.Sprintf("删除指令「%s」匹配到多个已有账户，已跳过以避免误删，请指定具体账户名称。", name))
+						continue
 					}
 				}
 			}
@@ -1671,9 +1826,9 @@ func ValidateAndBuildProposal(rawJSON string, ec ExtractContext) (DraftProposal,
 			var minor int64
 			var monthlyPtr *int64
 			var monthsPtr *int
-			if len(rop.MonthlyAmount) > 0 && string(rop.MonthlyAmount) != "null" && rop.MonthsCovered != nil && *rop.MonthsCovered > 0 {
+			if len(rop.MonthlyAmount) > 0 && string(rop.MonthlyAmount) != "null" && rop.MonthsCovered != nil && *rop.MonthsCovered >= 1 && *rop.MonthsCovered <= 24 {
 				if mStr, err := rawNumToString(rop.MonthlyAmount); err == nil {
-					if mm, err := review.ParseDecimalToMinor(mStr, curr); err == nil {
+					if mm, err := review.ParseDecimalToMinor(mStr, curr); err == nil && mm >= 0 {
 						monthlyPtr = &mm
 						mc := *rop.MonthsCovered
 						monthsPtr = &mc
@@ -1690,6 +1845,10 @@ func ValidateAndBuildProposal(rawJSON string, ec ExtractContext) (DraftProposal,
 				mm, err := review.ParseDecimalToMinor(aStr, curr)
 				if err != nil {
 					proposal.Warnings = append(proposal.Warnings, fmt.Sprintf("收支项「%s」金额解析失败，已跳过。", rop.DisplayName))
+					continue
+				}
+				if mm < 0 {
+					proposal.Warnings = append(proposal.Warnings, fmt.Sprintf("收支项「%s」金额不能为负数，已跳过。", rop.DisplayName))
 					continue
 				}
 				minor = mm
@@ -1810,15 +1969,18 @@ func ValidateAndBuildProposal(rawJSON string, ec ExtractContext) (DraftProposal,
 	return proposal, nil
 }
 
-func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string]bool) (store.CandidateBalanceOp, string, string, error) {
+func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string]bool) (store.CandidateBalanceOp, []string, []string, string, error) {
 	curr := review.NormalizeCurrency(firstNonEmpty(rop.Currency, ec.ReportCurrency))
 	amtStr, err := rawNumToString(rop.Amount)
 	if err != nil {
-		return store.CandidateBalanceOp{}, "", "", err
+		return store.CandidateBalanceOp{}, nil, nil, "", err
 	}
 	minor, err := review.ParseDecimalToMinor(amtStr, curr)
 	if err != nil {
-		return store.CandidateBalanceOp{}, "", "", err
+		return store.CandidateBalanceOp{}, nil, nil, "", err
+	}
+	if minor < 0 {
+		return store.CandidateBalanceOp{}, nil, nil, "", fmt.Errorf("余额金额不能为负数（负债请直接填正数本金）")
 	}
 
 	name := strings.TrimSpace(rop.DisplayName)
@@ -1826,7 +1988,7 @@ func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string
 		name = strings.TrimSpace(rop.Platform)
 	}
 	if name == "" {
-		return store.CandidateBalanceOp{}, "", "", fmt.Errorf("缺少账户名称")
+		return store.CandidateBalanceOp{}, nil, nil, "", fmt.Errorf("缺少账户名称")
 	}
 
 	itemType := rop.ItemType
@@ -1841,17 +2003,71 @@ func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string
 			cat = review.CatOtherAsset
 		}
 	}
+	if itemType == review.ItemTypeLiability {
+		cat = review.CatDebt
+	}
 	valDate := firstNonEmpty(rop.ValuationDate, ec.Today)
 
-	matchedAccID := strings.TrimSpace(rop.AccountID)
-	matchedItemID := strings.TrimSpace(rop.ItemID)
-	if matchedAccID == "" && matchedItemID == "" {
+	// Safe account matching:
+	// 1. Validate explicit item_id / account_id against existing context.
+	// 2. Otherwise match ONLY by exact DisplayName (disambiguated by platform) or unique single-account platform match.
+	// NEVER blindly match by (Platform + Category), which would silently overwrite sibling accounts on the same broker/bank!
+	matchedAccID := ""
+	matchedItemID := ""
+	if rawItemID := strings.TrimSpace(rop.ItemID); rawItemID != "" {
 		for _, ref := range ec.ExistingBalances {
-			if strings.EqualFold(strings.TrimSpace(ref.DisplayName), name) ||
-				(rop.Platform != "" && strings.EqualFold(strings.TrimSpace(ref.Platform), strings.TrimSpace(rop.Platform)) && ref.Category == cat) {
-				matchedAccID = ref.AccountID
+			if ref.ItemID == rawItemID {
 				matchedItemID = ref.ItemID
+				matchedAccID = ref.AccountID
 				break
+			}
+		}
+	}
+	if matchedItemID == "" {
+		if rawAccID := strings.TrimSpace(rop.AccountID); rawAccID != "" {
+			for _, ref := range ec.ExistingBalances {
+				if ref.AccountID == rawAccID && ref.ParentItemID == "" {
+					matchedItemID = ref.ItemID
+					matchedAccID = ref.AccountID
+					break
+				}
+			}
+		}
+	}
+	if matchedAccID == "" && matchedItemID == "" {
+		plat := strings.TrimSpace(rop.Platform)
+		var exactMatches []CompactBalanceRef
+		for _, ref := range ec.ExistingBalances {
+			if ref.ParentItemID != "" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(ref.DisplayName), name) {
+				exactMatches = append(exactMatches, ref)
+			}
+		}
+		if len(exactMatches) == 1 {
+			matchedAccID = exactMatches[0].AccountID
+			matchedItemID = exactMatches[0].ItemID
+		} else if len(exactMatches) > 1 && plat != "" {
+			for _, ref := range exactMatches {
+				if strings.EqualFold(strings.TrimSpace(ref.Platform), plat) {
+					matchedAccID = ref.AccountID
+					matchedItemID = ref.ItemID
+					break
+				}
+			}
+		}
+		// If user only spoke the platform name (e.g. "招行 25万") and there is uniquely ONE top-level account on that platform
+		if matchedAccID == "" && plat != "" && strings.EqualFold(name, plat) {
+			var platMatches []CompactBalanceRef
+			for _, ref := range ec.ExistingBalances {
+				if ref.ParentItemID == "" && strings.EqualFold(strings.TrimSpace(ref.Platform), plat) {
+					platMatches = append(platMatches, ref)
+				}
+			}
+			if len(platMatches) == 1 {
+				matchedAccID = platMatches[0].AccountID
+				matchedItemID = platMatches[0].ItemID
 			}
 		}
 	}
@@ -1871,30 +2087,43 @@ func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string
 		SourceQuote:   rop.SourceQuote,
 	}
 
-	needsFX := ""
-	if !knownFX[curr] {
-		needsFX = curr
+	missingSet := make(map[string]bool)
+	var missingCurrs []string
+	recordMissingFX := func(c string) {
+		if !knownFX[c] && !missingSet[c] {
+			missingSet[c] = true
+			missingCurrs = append(missingCurrs, c)
+		}
 	}
+	recordMissingFX(curr)
 
+	var childWarnings []string
 	for _, rch := range rop.Children {
 		chCurr := review.NormalizeCurrency(firstNonEmpty(rch.Currency, curr))
 		chAmtStr, err := rawNumToString(rch.Amount)
 		if err != nil {
+			childWarnings = append(childWarnings, fmt.Sprintf("「%s」下子项「%s」金额缺失，已跳过。", name, rch.DisplayName))
 			continue
 		}
 		chMinor, err := review.ParseDecimalToMinor(chAmtStr, chCurr)
-		if err != nil {
+		if err != nil || chMinor < 0 {
+			childWarnings = append(childWarnings, fmt.Sprintf("「%s」下子项「%s」金额无效，已跳过。", name, rch.DisplayName))
 			continue
 		}
 		chName := firstNonEmpty(rch.DisplayName, review.CategoryLabel(rch.Category))
-		chCat := firstNonEmpty(rch.Category, review.CatOtherAsset)
-		if !knownFX[chCurr] && needsFX == "" {
-			needsFX = chCurr
+		chType := firstNonEmpty(rch.ItemType, itemType)
+		if chType != itemType {
+			chType = itemType
 		}
+		chCat := firstNonEmpty(rch.Category, review.CatOtherAsset)
+		if chType == review.ItemTypeLiability {
+			chCat = review.CatDebt
+		}
+		recordMissingFX(chCurr)
 		cand.Children = append(cand.Children, store.CandidateBalanceOp{
 			DisplayName:   chName,
 			Platform:      firstNonEmpty(rch.Platform, cand.Platform),
-			ItemType:      firstNonEmpty(rch.ItemType, itemType),
+			ItemType:      chType,
 			Category:      chCat,
 			Market:        firstNonEmpty(rch.Market, cand.Market),
 			AmountMinor:   chMinor,
@@ -1913,7 +2142,7 @@ func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string
 	if len(cand.Children) > 0 {
 		summary += fmt.Sprintf("（含 %d 项拆分，不重复加总）", len(cand.Children))
 	}
-	return cand, needsFX, summary, nil
+	return cand, missingCurrs, childWarnings, summary, nil
 }
 
 func rawNumToString(raw json.RawMessage) (string, error) {
@@ -1957,9 +2186,41 @@ func extractJSONObject(s string) string {
 		}
 	}
 	start := strings.Index(s, "{")
-	end := strings.LastIndex(s, "}")
-	if start >= 0 && end > start {
-		return s[start : end+1]
+	if start >= 0 {
+		// Scan for the balanced JSON object matching the opening brace so trailing prose containing '}' won't break parsing.
+		depth := 0
+		inString := false
+		escaped := false
+		for i := start; i < len(s); i++ {
+			ch := s[i]
+			if inString {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+				} else if ch == '"' {
+					inString = false
+				}
+				continue
+			}
+			switch ch {
+			case '"':
+				inString = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					return s[start : i+1]
+				}
+			}
+		}
+		end := strings.LastIndex(s, "}")
+		if end > start {
+			return s[start : end+1]
+		}
 	}
 	return s
 }

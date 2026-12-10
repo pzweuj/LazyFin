@@ -3,6 +3,7 @@ import type {
   AgentRole,
   AuthState,
   CandidateOperation,
+  ChatMode,
   ChatTurn,
   DraftProposal,
   FetchedFXRate,
@@ -20,6 +21,32 @@ import type {
 
 const CSRF_HEADER = { 'X-LazyFin-Requested-With': 'fetch' };
 
+export interface ApiTransport {
+  fetch: (path: string, init?: RequestInit) => Promise<Response>;
+}
+
+let activeTransport: ApiTransport = {
+  fetch: (path, init) => fetch(path, init),
+};
+
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Allow future desktop/MyGo WebView wrappers to plug in a native transport without modifying UI components. */
+export function setApiTransport(transport: ApiTransport): void {
+  activeTransport = transport;
+}
+
+/** Register a global 401 callback so expired sessions always transition cleanly back to the login screen. */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+function handleAuthStatus(path: string, status: number): void {
+  if (status === 401 && !path.startsWith('/api/auth/')) {
+    unauthorizedHandler?.();
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const method = (init?.method || 'GET').toUpperCase();
   const isWrite = method !== 'GET' && method !== 'HEAD';
@@ -29,13 +56,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...((init?.headers as Record<string, string>) || {}),
   };
 
-  const res = await fetch(path, {
+  const res = await activeTransport.fetch(path, {
     ...init,
     headers,
     credentials: 'same-origin',
   });
 
   if (!res.ok) {
+    handleAuthStatus(path, res.status);
     let msg = `请求失败 (${res.status})`;
     try {
       const data = await res.json();
@@ -58,8 +86,9 @@ async function downloadBlob(path: string, filenameFallback: string, init?: Reque
     ...((init?.headers as Record<string, string>) || {}),
   };
 
-  const res = await fetch(path, { ...init, headers, credentials: 'same-origin' });
+  const res = await activeTransport.fetch(path, { ...init, headers, credentials: 'same-origin' });
   if (!res.ok) {
+    handleAuthStatus(path, res.status);
     let msg = `导出失败 (${res.status})`;
     try {
       const data = await res.json();
@@ -256,6 +285,11 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  copyPriorCashflows: (year: number) =>
+    request<{ detail: YearDetailResponse; copied: number }>(`/api/years/${year}/cashflows/copy-prior`, {
+      method: 'POST',
+    }),
+
   deleteCashflow: (year: number, id: string) =>
     request<YearDetailResponse>(`/api/years/${year}/cashflows/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -291,10 +325,10 @@ export const api = {
   listChat: (year: number) =>
     request<{ turns: ChatTurn[]; llm: LLMStatus }>(`/api/years/${year}/chat`),
 
-  extractChat: (year: number, message: string) =>
+  extractChat: (year: number, message: string, mode: ChatMode = 'team') =>
     request<{ turn: ChatTurn; proposal: DraftProposal }>(`/api/years/${year}/chat/extract`, {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, mode }),
     }),
 
   streamChat: async (
@@ -303,9 +337,14 @@ export const api = {
     callbacks: {
       onRoleStart?: (ev: TeamStreamEvent) => void;
       onRoleMessage?: (msg: RoleMessage) => void;
+    },
+    opts?: {
+      mode?: ChatMode;
+      signal?: AbortSignal;
     }
   ): Promise<{ turn: ChatTurn; proposal: DraftProposal }> => {
-    const res = await fetch(`/api/years/${year}/chat/stream`, {
+    const path = `/api/years/${year}/chat/stream`;
+    const res = await activeTransport.fetch(path, {
       method: 'POST',
       headers: {
         ...CSRF_HEADER,
@@ -313,10 +352,12 @@ export const api = {
         Accept: 'text/event-stream',
       },
       credentials: 'same-origin',
-      body: JSON.stringify({ message }),
+      signal: opts?.signal,
+      body: JSON.stringify({ message, mode: opts?.mode || 'team' }),
     });
 
     if (!res.ok) {
+      handleAuthStatus(path, res.status);
       let msg = `请求失败 (${res.status})`;
       try {
         const data = await res.json();
@@ -433,6 +474,7 @@ export const api = {
       one_off_expense_minor?: number;
       income_stress_drop_minor?: number;
       selected_scenario_id?: string;
+      clear_selected_scenario?: boolean;
       decision_reason?: string;
       mark_saved?: boolean;
       sync_opening_cash_from_base?: boolean;

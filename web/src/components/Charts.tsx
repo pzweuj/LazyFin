@@ -178,11 +178,17 @@ export const NetWorthTrajectoryChart: React.FC<TrajectoryProps> = ({
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
-  const points = [...years]
+  const allBalanceYears = [...years]
     .filter((y) => y.has_balances && y.net_worth_minor !== undefined)
     .sort((a, b) => a.year - b.year);
+  const normReportCurr = (reportCurrency || 'CNY').toUpperCase();
+  const points = allBalanceYears.filter(
+    (y) => (y.report_currency || 'CNY').toUpperCase() === normReportCurr
+  );
+  const excludedOtherCurrencyCount = allBalanceYears.length - points.length;
 
-  // If fewer than 2 years have balances, show a sleek Asset vs Liability Leverage Meter
+  // If fewer than 2 same-currency years have balances, show a sleek Asset vs Liability Leverage Meter
+  // (never plot heterogeneous currencies with different exchange rates or decimal digits on the same Y-axis!)
   if (points.length < 2) {
     const gross = totalAssetsMinor + totalLiabilitiesMinor;
     const assetPct = gross > 0 ? (totalAssetsMinor / gross) * 100 : 100;
@@ -194,7 +200,9 @@ export const NetWorthTrajectoryChart: React.FC<TrajectoryProps> = ({
         <div className="chart-head">
           <span className="chart-title">资产负债健康度</span>
           <span className="muted" style={{ fontSize: 12 }}>
-            多年度后将自动切换为净资产走势曲线
+            {excludedOtherCurrencyCount > 0
+              ? `其余 ${excludedOtherCurrencyCount} 个年份报告币种不同，不混画同轴曲线`
+              : '多年度后将自动切换为净资产走势曲线'}
           </span>
         </div>
 
@@ -301,7 +309,14 @@ export const NetWorthTrajectoryChart: React.FC<TrajectoryProps> = ({
   return (
     <div className="chart-card">
       <div className="chart-head">
-        <span className="chart-title">跨年净资产走势</span>
+        <span className="chart-title">
+          跨年净资产走势
+          {excludedOtherCurrencyCount > 0 && (
+            <span className="muted" style={{ fontSize: 11, fontWeight: 400, marginLeft: 6 }}>
+              仅同币种 {normReportCurr}
+            </span>
+          )}
+        </span>
         <span className="num-inline" style={{ fontSize: 12.5, fontWeight: 600 }}>
           {focused.item.year} 年：{formatMoney(focused.item.net_worth_minor, focused.item.report_currency)}{' '}
           {focused.item.report_currency}

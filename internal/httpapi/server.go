@@ -8,12 +8,14 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"lazyfin/internal/agent"
@@ -22,12 +24,84 @@ import (
 	"lazyfin/internal/store"
 )
 
+// AppVersion can be overridden at build time via -ldflags "-X lazyfin/internal/httpapi.AppVersion=vX.Y.Z".
+var AppVersion = "0.3.0"
+
 const (
-	AppVersion        = "0.3.0"
 	sessionCookieName = "lazyfin_session"
 )
 
 type ctxUserKey struct{}
+
+type loginAttemptRecord struct {
+	failures    int
+	windowStart time.Time
+	lockedUntil time.Time
+}
+
+type loginRateLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*loginAttemptRecord
+}
+
+func newLoginRateLimiter() *loginRateLimiter {
+	return &loginRateLimiter{entries: make(map[string]*loginAttemptRecord)}
+}
+
+func (l *loginRateLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rec, ok := l.entries[ip]
+	if !ok {
+		return true, 0
+	}
+	if now.Before(rec.lockedUntil) {
+		return false, rec.lockedUntil.Sub(now)
+	}
+	if now.Sub(rec.windowStart) > 10*time.Minute {
+		delete(l.entries, ip)
+	}
+	return true, 0
+}
+
+func (l *loginRateLimiter) recordFailure(ip string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.entries) > 2048 {
+		for k, v := range l.entries {
+			if now.Sub(v.windowStart) > 15*time.Minute && now.After(v.lockedUntil) {
+				delete(l.entries, k)
+			}
+		}
+	}
+	rec, ok := l.entries[ip]
+	if !ok || now.Sub(rec.windowStart) > 10*time.Minute {
+		rec = &loginAttemptRecord{windowStart: now}
+		l.entries[ip] = rec
+	}
+	rec.failures++
+	if rec.failures >= 5 {
+		shift := rec.failures - 5
+		if shift > 4 {
+			shift = 4
+		}
+		rec.lockedUntil = now.Add(time.Duration(15<<shift) * time.Second) // 15s, 30s, 60s, 120s, 240s
+	}
+}
+
+func (l *loginRateLimiter) reset(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.entries, ip)
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
 
 // Server exposes the LazyFin HTTP API and optional embedded static SPA.
 type Server struct {
@@ -37,6 +111,7 @@ type Server struct {
 	staticFS     fs.FS
 	mux          *http.ServeMux
 	logger       *log.Logger
+	loginLimiter *loginRateLimiter
 	csrfCheck    bool
 	authDisabled bool
 }
@@ -69,6 +144,7 @@ func NewServer(opts Options) *Server {
 		staticFS:     opts.StaticFS,
 		mux:          http.NewServeMux(),
 		logger:       l,
+		loginLimiter: newLoginRateLimiter(),
 		csrfCheck:    opts.CSRFCheck,
 		authDisabled: opts.AuthDisabled,
 	}
@@ -84,6 +160,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sw.Header().Set("X-Content-Type-Options", "nosniff")
 	sw.Header().Set("X-Frame-Options", "DENY")
 	sw.Header().Set("Referrer-Policy", "no-referrer")
+	sw.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
 
 	// Same-origin / CSRF protection for all mutating API requests
 	if s.csrfCheck && isWriteMethod(r.Method) && strings.HasPrefix(r.URL.Path, "/api/") {
@@ -159,6 +236,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/years/{year}/balances/confirm-carry-over", s.handleConfirmCarryOver)
 
 	s.mux.HandleFunc("POST /api/years/{year}/cashflows", s.handleUpsertCashflow)
+	s.mux.HandleFunc("POST /api/years/{year}/cashflows/copy-prior", s.handleCopyPriorCashflows)
 	s.mux.HandleFunc("DELETE /api/years/{year}/cashflows/{id}", s.handleDeleteCashflow)
 
 	s.mux.HandleFunc("PUT /api/years/{year}/fx", s.handleUpsertFX)
@@ -195,10 +273,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// Never expose LLM endpoints, masked keys, models, or custom prompts on this unauthenticated endpoint.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
 		"version": AppVersion,
-		"llm":     s.agent.Status(r.Context()),
 	})
 }
 
@@ -215,13 +293,15 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token 
 	})
 }
 
-func (s *Server) clearSessionCookie(w http.ResponseWriter) {
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	isHTTPS := r != nil && (r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
+		Secure:   isHTTPS,
 		MaxAge:   -1,
 	})
 }
@@ -291,6 +371,14 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	now := time.Now()
+	if ok, retryAfter := s.loginLimiter.allow(ip, now); !ok {
+		secs := int(retryAfter.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("登录尝试过于频繁，请 %d 秒后重试", secs))
+		return
+	}
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -302,12 +390,14 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	user, token, err := s.store.Login(r.Context(), body.Username, body.Password)
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidCredentials) {
+			s.loginLimiter.recordFailure(ip, time.Now())
 			writeError(w, http.StatusUnauthorized, "用户名或密码错误")
 			return
 		}
 		writeStoreError(w, err)
 		return
 	}
+	s.loginLimiter.reset(ip)
 	s.setSessionCookie(w, r, token)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
@@ -320,7 +410,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie(sessionCookieName); err == nil {
 		_ = s.store.RevokeSession(r.Context(), cookie.Value)
 	}
-	s.clearSessionCookie(w)
+	s.clearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"logged_out": true})
 }
 
@@ -690,6 +780,23 @@ func (s *Server) handleUpsertCashflow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func (s *Server) handleCopyPriorCashflows(w http.ResponseWriter, r *http.Request) {
+	year, err := parseYearParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效年份")
+		return
+	}
+	detail, copied, err := s.store.CopyPriorRecurringCashflows(r.Context(), year)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"detail": detail,
+		"copied": copied,
+	})
+}
+
 func (s *Server) handleDeleteCashflow(w http.ResponseWriter, r *http.Request) {
 	year, err := parseYearParam(r)
 	if err != nil {
@@ -831,20 +938,24 @@ func (s *Server) handleSyncFX(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updatedList := make([]fx.FetchedRate, 0, len(fetched))
+	batchInputs := make([]store.FXRateInput, 0, len(fetched))
 	for _, fr := range fetched {
-		updated, err := s.store.UpsertFXRate(r.Context(), year, store.FXRateInput{
+		batchInputs = append(batchInputs, store.FXRateInput{
 			FromCurrency: fr.FromCurrency,
 			ToCurrency:   fr.ToCurrency,
 			RateMicro:    fr.RateMicro,
 			RateDate:     fr.RateDate,
 			Source:       fr.Source,
 		})
+		updatedList = append(updatedList, fr)
+	}
+	if len(batchInputs) > 0 {
+		updated, err := s.store.UpsertFXRates(r.Context(), year, batchInputs)
 		if err != nil {
 			writeStoreError(w, err)
 			return
 		}
 		detail = updated
-		updatedList = append(updatedList, fr)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -895,9 +1006,14 @@ func (s *Server) buildExtractContext(ctx context.Context, year int, detail store
 		if b.SourceType == review.SourceDerivedRemainder {
 			continue
 		}
+		parentID := ""
+		if b.ParentItemID != nil {
+			parentID = *b.ParentItemID
+		}
 		refs = append(refs, agent.CompactBalanceRef{
 			ItemID:          b.ID,
 			AccountID:       b.AccountID,
+			ParentItemID:    parentID,
 			DisplayName:     b.DisplayName,
 			Platform:        b.Platform,
 			ItemType:        b.ItemType,
@@ -908,6 +1024,7 @@ func (s *Server) buildExtractContext(ctx context.Context, year int, detail store
 			ValuationDate:   b.ValuationDate,
 			CarriedFromYear: b.CarriedFromYear,
 			Confirmed:       b.ConfirmedAt != nil,
+			IncludeInTotal:  b.IncludeInTotal,
 		})
 	}
 	cfRefs := make([]agent.CompactCashflowRef, 0, len(detail.Cashflows))
@@ -936,7 +1053,7 @@ func (s *Server) buildExtractContext(ctx context.Context, year int, detail store
 	}
 
 	var sumRef *agent.CompactSummaryRef
-	if detail.Summary.HasBalances || len(detail.Cashflows) > 0 {
+	if detail.Summary.HasBalances || len(detail.Cashflows) > 0 || strings.TrimSpace(detail.Version.Notes) != "" || detail.PriorPlanComparison != nil {
 		catNotes := make([]string, 0, len(detail.Summary.Categories))
 		for _, c := range detail.Summary.Categories {
 			catNotes = append(catNotes, fmt.Sprintf("%s:%s %s", c.Label, review.FormatMinorPlain(c.TotalMinor, reportCurr), reportCurr))
@@ -949,16 +1066,79 @@ func (s *Server) buildExtractContext(ctx context.Context, year int, detail store
 				yoyNote = fmt.Sprintf("较 %d 年账面变化 %s %s（口径变动）", detail.Summary.YoY.PriorYear, review.FormatMinorPlain(*detail.Summary.YoY.RawDeltaMinor, reportCurr), reportCurr)
 			}
 		}
+		var totalInc, totalExp, derivedSav string
+		if detail.Summary.Savings.HasIncome {
+			totalInc = review.FormatMinorPlain(detail.Summary.Savings.TotalIncomeMinor, reportCurr) + " " + reportCurr
+		}
+		if detail.Summary.Savings.HasExpense {
+			totalExp = review.FormatMinorPlain(detail.Summary.Savings.TotalExpenseMinor, reportCurr) + " " + reportCurr
+		}
+		if detail.Summary.Savings.DerivedMinor != nil {
+			derivedSav = review.FormatMinorPlain(*detail.Summary.Savings.DerivedMinor, reportCurr) + " " + reportCurr
+		}
+		priorPlanNote := ""
+		if pp := detail.PriorPlanComparison; pp != nil {
+			pCurr := pp.PlanCurrency
+			if pCurr == "" {
+				pCurr = reportCurr
+			}
+			plannedCash := "未估算"
+			if pp.PlannedEndingCashMinor != nil {
+				plannedCash = review.FormatMinorPlain(*pp.PlannedEndingCashMinor, pCurr) + " " + pCurr
+			}
+			priorPlanNote = fmt.Sprintf("%d年选用「%s」（预计期末现金 %s，实际现金 %s %s，理由：%s）",
+				pp.PlanYear, pp.SelectedScenarioName, plannedCash,
+				review.FormatMinorPlain(pp.ActualEndingCashMinor, reportCurr), reportCurr, truncateRunes(pp.DecisionReason, 80))
+		}
+		nextPlanNote := ""
+		if pc, pErr := s.store.GetPlanIfExists(ctx, year); pErr == nil && pc != nil {
+			pCurr := pc.Plan.ReportCurrency
+			if pCurr == "" {
+				pCurr = reportCurr
+			}
+			parts := []string{fmt.Sprintf("目标%d年，期初现金 %s %s", pc.Plan.TargetYear, review.FormatMinorPlain(pc.Plan.OpeningCashMinor, pCurr), pCurr)}
+			if pc.Plan.ExpectedIncomeMinor != nil {
+				parts = append(parts, "预计收入 "+review.FormatMinorPlain(*pc.Plan.ExpectedIncomeMinor, pCurr))
+			}
+			if pc.Plan.LivingAndInsuranceMinor != nil {
+				parts = append(parts, "生活及保费 "+review.FormatMinorPlain(*pc.Plan.LivingAndInsuranceMinor, pCurr))
+			}
+			if pc.Plan.RegularDebtServiceMinor > 0 {
+				parts = append(parts, "常规还贷 "+review.FormatMinorPlain(pc.Plan.RegularDebtServiceMinor, pCurr))
+			}
+			if pc.Plan.SelectedScenarioID != nil {
+				for _, sc := range pc.Scenarios {
+					if sc.Scenario.ID == *pc.Plan.SelectedScenarioID {
+						scDesc := fmt.Sprintf("已选方案「%s」（新增投资 %s，额外还本 %s", sc.Scenario.Name,
+							review.FormatMinorPlain(sc.Scenario.NewInvestmentMinor, pCurr),
+							review.FormatMinorPlain(sc.Scenario.ExtraDebtRepayMinor, pCurr))
+						if sc.ProjectedEndingCashMinor != nil {
+							scDesc += "，预计期末现金 " + review.FormatMinorPlain(*sc.ProjectedEndingCashMinor, pCurr)
+						}
+						scDesc += "）"
+						parts = append(parts, scDesc)
+						break
+					}
+				}
+			}
+			nextPlanNote = strings.Join(parts, "，")
+		}
 		sumRef = &agent.CompactSummaryRef{
 			TotalAssets:      review.FormatMinorPlain(detail.Summary.TotalAssetsMinor, reportCurr) + " " + reportCurr,
 			TotalLiabilities: review.FormatMinorPlain(detail.Summary.TotalLiabilitiesMinor, reportCurr) + " " + reportCurr,
 			NetWorth:         review.FormatMinorPlain(detail.Summary.NetWorthMinor, reportCurr) + " " + reportCurr,
 			ConfirmedCash:    review.FormatMinorPlain(detail.Summary.ConfirmedCashMinor, reportCurr) + " " + reportCurr,
+			TotalIncome:      totalInc,
+			TotalExpense:     totalExp,
+			DerivedSavings:   derivedSav,
 			IsPartial:        detail.Summary.IsPartial,
 			EstimatedCount:   detail.Summary.EstimatedCount,
 			MissingFX:        detail.Summary.MissingFXCurrencies,
 			Categories:       catNotes,
 			YoYNote:          yoyNote,
+			PriorPlanNote:    priorPlanNote,
+			NextYearPlanNote: nextPlanNote,
+			Notes:            truncateRunes(detail.Version.Notes, 240),
 		}
 	}
 
@@ -1035,6 +1215,7 @@ func (s *Server) handleChatExtract(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Message string `json:"message"`
+		Mode    string `json:"mode"` // team (default) | fast
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1053,8 +1234,9 @@ func (s *Server) handleChatExtract(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ec := s.buildExtractContext(r.Context(), year, detail)
+	opts := agent.TurnOptions{FastMode: strings.EqualFold(strings.TrimSpace(body.Mode), "fast")}
 
-	proposal, err := s.agent.Extract(r.Context(), msg, ec)
+	proposal, err := s.agent.RunTeamTurnWithOptions(r.Context(), msg, ec, opts, nil)
 	if err != nil {
 		if errors.Is(err, agent.ErrNotConfigured) {
 			writeError(w, http.StatusServiceUnavailable, "尚未配置 Agent 团队模型，请点击右上角「Agent 配置」在页面中配置后使用；手工复盘、透视与规划可离线照常使用。")
@@ -1084,6 +1266,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Message string `json:"message"`
+		Mode    string `json:"mode"` // team (default) | fast
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1107,6 +1290,11 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ec := s.buildExtractContext(r.Context(), year, detail)
+	opts := agent.TurnOptions{FastMode: strings.EqualFold(strings.TrimSpace(body.Mode), "fast")}
+
+	// Lift server WriteTimeout on this SSE stream so slow multi-role reasoning turns are never cut short mid-discussion.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	flusher, _ := w.(http.Flusher)
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -1115,26 +1303,55 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
+	var writeMu sync.Mutex
 	writeSSE := func(eventName string, payload any) {
 		b, err := json.Marshal(payload)
 		if err != nil {
 			return
 		}
+		writeMu.Lock()
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, string(b))
 		if flusher != nil {
 			flusher.Flush()
 		}
+		writeMu.Unlock()
 	}
 
-	proposal, err := s.agent.RunTeamTurn(r.Context(), msg, ec, func(ev agent.TeamEvent) {
+	// Periodic SSE keepalive comments prevent Nginx / NAS reverse proxies from dropping long-running LLM turns.
+	keepaliveDone := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				writeMu.Lock()
+				_, _ = io.WriteString(w, ": keepalive\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+				writeMu.Unlock()
+			case <-keepaliveDone:
+				return
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}()
+
+	proposal, err := s.agent.RunTeamTurnWithOptions(r.Context(), msg, ec, opts, func(ev agent.TeamEvent) {
 		writeSSE(ev.Type, ev)
 	})
+	close(keepaliveDone)
 	if err != nil {
 		writeSSE("error", map[string]string{"error": err.Error()})
 		return
 	}
 
-	turn, err := s.store.SaveChatTurn(r.Context(), year, msg, proposal.AssistantReply, proposal)
+	// Persist with a short detached context so a last-millisecond client tab close never loses the completed turn.
+	saveCtx, saveCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer saveCancel()
+	turn, err := s.store.SaveChatTurn(saveCtx, year, msg, proposal.AssistantReply, proposal)
 	if err != nil {
 		writeSSE("error", map[string]string{"error": "保存本轮对话失败"})
 		return
@@ -1378,7 +1595,7 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 				"username":      u.Username,
 			}
 		} else {
-			s.clearSessionCookie(w)
+			s.clearSessionCookie(w, r)
 			authPayload = map[string]any{
 				"authenticated": false,
 				"needs_setup":   true,
@@ -1451,6 +1668,19 @@ func (w *statusWriter) Flush() {
 	}
 }
 
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func truncateRunes(s string, max int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "…"
+}
+
 func isWriteMethod(m string) bool {
 	return m == http.MethodPost || m == http.MethodPut || m == http.MethodPatch || m == http.MethodDelete
 }
@@ -1482,11 +1712,20 @@ func sameHost(a, b string) bool {
 	if a == b {
 		return true
 	}
-	// Treat localhost and 127.0.0.1 on the same port as equivalent local origin
-	norm := func(h string) string {
-		return strings.Replace(h, "localhost", "127.0.0.1", 1)
+	normHostPort := func(hp string) (string, string) {
+		h, p, err := net.SplitHostPort(hp)
+		if err != nil {
+			h = strings.Trim(hp, "[]")
+			p = ""
+		}
+		if h == "localhost" || h == "::1" {
+			h = "127.0.0.1"
+		}
+		return h, p
 	}
-	return norm(a) == norm(b)
+	ha, pa := normHostPort(a)
+	hb, pb := normHostPort(b)
+	return ha != "" && ha == hb && pa == pb
 }
 
 func parseYearParam(r *http.Request) (int, error) {

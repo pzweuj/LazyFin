@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { PlanCalculation, PlanScenario } from '../types';
 import {
   formatDateShort,
   formatMoney,
   inputStringToMinor,
+  makeIdempotencyKey,
   minorToInputString,
 } from '../utils/format';
 
@@ -12,13 +13,17 @@ import { PlanScenarioBarChart } from './Charts';
 
 interface PlanPageProps {
   baseYear: number;
+  refreshKey?: string;
   onToast: (msg: string) => void;
 }
 
-export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
+export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToast }) => {
   const [calc, setCalc] = useState<PlanCalculation | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const isDirtyRef = useRef(false);
+  const prevBaseYearRef = useRef<number>(baseYear);
 
   // Local editable assumption strings for smooth typing & immediate recalculation
   const [openingCash, setOpeningCash] = useState('');
@@ -59,15 +64,32 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
     setScenarioDrafts(nextDrafts);
     setSelectedId(p.selected_scenario_id || scList[0]?.id || '');
     setDecisionReason(p.decision_reason || '');
+    setIsDirty(false);
+    isDirtyRef.current = false;
+  };
+
+  const markDirty = () => {
+    setIsDirty(true);
+    isDirtyRef.current = true;
   };
 
   useEffect(() => {
     let mounted = true;
-    setLoading(true);
+    const yearChanged = prevBaseYearRef.current !== baseYear;
+    prevBaseYearRef.current = baseYear;
+    if (yearChanged) {
+      setLoading(true);
+    }
     api
       .getPlan(baseYear)
       .then((res) => {
-        if (mounted) hydrateFromCalc(res);
+        if (!mounted) return;
+        if (yearChanged || !isDirtyRef.current) {
+          hydrateFromCalc(res);
+        } else {
+          // Keep user's unsaved form edits intact while refreshing base year metadata (e.g. confirmed cash/liabilities)
+          setCalc(res);
+        }
       })
       .catch((err) => {
         if (mounted) onToast(err instanceof Error ? err.message : '加载明年计划失败');
@@ -78,7 +100,17 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
     return () => {
       mounted = false;
     };
-  }, [baseYear]);
+  }, [baseYear, refreshKey]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
 
   if (loading || !calc) {
     return <div className="muted">正在载入 {baseYear + 1} 年计划……</div>;
@@ -100,9 +132,11 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
   const ready = missingFields.length === 0;
 
   const effectiveIncome = ready ? incMinor! - stressMinor : null;
+  const annualCoreOutflow = ready ? livMinor! + debtMinor : null;
   const preAllocCash = ready
     ? openMinor + effectiveIncome! - livMinor! - debtMinor - oneOffMinor
     : null;
+  const stressExceedsIncome = ready && incMinor !== null && stressMinor > incMinor;
 
   const computeEnding = (sc: PlanScenario, includeStress = true) => {
     if (!ready || preAllocCash === null) return null;
@@ -119,7 +153,27 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
     );
   };
 
+  const computeRunwayMonths = (ending: number | null): number | null => {
+    if (ending === null || annualCoreOutflow === null || annualCoreOutflow <= 0) return null;
+    if (ending <= 0) return 0;
+    return (ending / annualCoreOutflow) * 12;
+  };
+
   const handleSave = async (markSaved: boolean) => {
+    if (
+      (incMinor !== null && incMinor < 0) ||
+      (livMinor !== null && livMinor < 0) ||
+      debtMinor < 0 ||
+      oneOffMinor < 0 ||
+      stressMinor < 0
+    ) {
+      onToast('收入、支出与压力减收假设不能为负数');
+      return;
+    }
+    if (scenarios.some((s) => s.new_investment_minor < 0 || s.extra_debt_repay_minor < 0)) {
+      onToast('各方案的新增投资与额外还本不能为负数');
+      return;
+    }
     setSaving(true);
     try {
       const updated = await api.updatePlan(baseYear, {
@@ -133,6 +187,7 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
         one_off_expense_minor: oneOffMinor,
         income_stress_drop_minor: stressMinor,
         selected_scenario_id: selectedId || undefined,
+        clear_selected_scenario: !selectedId,
         decision_reason: decisionReason,
         mark_saved: markSaved,
         scenarios,
@@ -151,19 +206,24 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
       const updated = await api.updatePlan(baseYear, {
         sync_opening_cash_from_base: true,
       });
-      hydrateFromCalc(updated);
-      onToast('已同步本年度最新确认现金余额');
+      // Only sync opening cash & base metadata without discarding unsaved user edits in other fields
+      const c = updated.plan.report_currency || 'CNY';
+      setCalc(updated);
+      setOpeningCash(minorToInputString(updated.plan.opening_cash_minor, c));
+      setOpeningOverridden(false);
+      onToast('已同步本年度最新确认现金余额（其他未保存编辑已保留）');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '同步失败');
     }
   };
 
   const updateScenario = (id: string, patch: Partial<PlanScenario>) => {
+    markDirty();
     setScenarios((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   };
 
   const addScenario = () => {
-    const newId = `tmp-${Date.now()}`;
+    const newId = makeIdempotencyKey();
     const newSc: PlanScenario = {
       id: newId,
       plan_id: calc.plan.id,
@@ -174,12 +234,14 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
       notes: '',
       sort_order: scenarios.length,
     };
+    markDirty();
     setScenarios((prev) => [...prev, newSc]);
     setScenarioDrafts((prev) => ({ ...prev, [newId]: { invest: '0', repay: '0' } }));
   };
 
   const removeScenario = (id: string) => {
     if (scenarios.length <= 1) return;
+    markDirty();
     setScenarios((prev) => prev.filter((s) => s.id !== id));
     if (selectedId === id) {
       setSelectedId('');
@@ -202,6 +264,7 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
                 已保存 · {formatDateShort(calc.plan.saved_at)}
               </span>
             )}
+            {isDirty && <span className="tag tag-warn">有未保存修改</span>}
           </div>
           <p className="doc-subtitle">
             所有收入、支出与投资均为独立可编辑假设；未来投资回报与汇率变动不自动计为已实现收益。
@@ -264,6 +327,7 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
               onChange={(e) => {
                 setOpeningCash(e.target.value);
                 setOpeningOverridden(true);
+                markDirty();
               }}
               placeholder="0"
             />
@@ -274,7 +338,10 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
             <input
               className="input input-num"
               value={expectedIncome}
-              onChange={(e) => setExpectedIncome(e.target.value)}
+              onChange={(e) => {
+                setExpectedIncome(e.target.value);
+                markDirty();
+              }}
               placeholder="请输入全年估算，如 300000"
             />
           </div>
@@ -284,7 +351,10 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
             <input
               className="input input-num"
               value={livingExpense}
-              onChange={(e) => setLivingExpense(e.target.value)}
+              onChange={(e) => {
+                setLivingExpense(e.target.value);
+                markDirty();
+              }}
               placeholder="请输入全年估算，如 150000"
             />
           </div>
@@ -294,7 +364,10 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
             <input
               className="input input-num"
               value={regularDebt}
-              onChange={(e) => setRegularDebt(e.target.value)}
+              onChange={(e) => {
+                setRegularDebt(e.target.value);
+                markDirty();
+              }}
               placeholder="0"
             />
           </div>
@@ -304,7 +377,10 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
             <input
               className="input input-num"
               value={oneOffExpense}
-              onChange={(e) => setOneOffExpense(e.target.value)}
+              onChange={(e) => {
+                setOneOffExpense(e.target.value);
+                markDirty();
+              }}
               placeholder="如旅行、装修、换车"
             />
           </div>
@@ -314,7 +390,10 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
             <input
               className="input input-num"
               value={stressDrop}
-              onChange={(e) => setStressDrop(e.target.value)}
+              onChange={(e) => {
+                setStressDrop(e.target.value);
+                markDirty();
+              }}
               placeholder="0（按同公式重算）"
             />
           </div>
@@ -350,6 +429,14 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
         <div className="notice-strip warn" style={{ marginTop: 18 }}>
           <div className="notice-text">
             请先补充 <strong>{missingFields.join('、')}</strong> 的年度估算，系统将立即计算各方案的预计期末现金。
+          </div>
+        </div>
+      )}
+
+      {stressExceedsIncome && (
+        <div className="notice-strip warn" style={{ marginTop: 12 }}>
+          <div className="notice-text">
+            当前压力减收假设高于预计到手收入，压力后收入已为负值，请确认是否符合预期。
           </div>
         </div>
       )}
@@ -404,6 +491,10 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
                 const isSelected = selectedId === sc.id;
                 const ending = computeEnding(sc, true);
                 const baselineEnding = computeEnding(sc, false);
+                const runwayMonths = computeRunwayMonths(ending);
+                const exceedsDebt =
+                  calc.total_liabilities_minor > 0 &&
+                  sc.extra_debt_repay_minor > calc.total_liabilities_minor;
                 const draft = scenarioDrafts[sc.id] ?? {
                   invest: minorToInputString(sc.new_investment_minor, curr),
                   repay: minorToInputString(sc.extra_debt_repay_minor, curr),
@@ -412,14 +503,20 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
                   <tr
                     key={sc.id}
                     className={isSelected ? 'row-selected' : ''}
-                    onClick={() => setSelectedId(sc.id)}
+                    onClick={() => {
+                      setSelectedId(sc.id);
+                      markDirty();
+                    }}
                   >
                     <td>
                       <input
                         type="radio"
                         name="selected_scenario"
                         checked={isSelected}
-                        onChange={() => setSelectedId(sc.id)}
+                        onChange={() => {
+                          setSelectedId(sc.id);
+                          markDirty();
+                        }}
                       />
                     </td>
                     <td onClick={(e) => e.stopPropagation()}>
@@ -475,11 +572,25 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
                               基准 {formatMoney(baselineEnding, curr)}
                             </div>
                           )}
+                          {runwayMonths !== null && (
+                            <div className="muted" style={{ fontSize: 11, fontWeight: 400 }}>
+                              安全垫约 {runwayMonths.toFixed(1)} 个月刚性支出
+                            </div>
+                          )}
                         </>
                       )}
                       {sc.extra_debt_repay_minor > 0 && (
                         <div className="muted" style={{ fontSize: 11, fontWeight: 400 }}>
-                          另减本金 {formatMoney(sc.extra_debt_repay_minor, curr)}
+                          另减本金{' '}
+                          {formatMoney(
+                            exceedsDebt ? calc.total_liabilities_minor : sc.extra_debt_repay_minor,
+                            curr
+                          )}
+                        </div>
+                      )}
+                      {exceedsDebt && (
+                        <div style={{ fontSize: 10.5, color: 'var(--tv-amber)', fontWeight: 500 }}>
+                          超过当前总负债
                         </div>
                       )}
                     </td>
@@ -523,6 +634,7 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
             const isSelected = selectedId === sc.id;
             const ending = computeEnding(sc, true);
             const baselineEnding = computeEnding(sc, false);
+            const runwayMonths = computeRunwayMonths(ending);
             const draft = scenarioDrafts[sc.id] ?? {
               invest: minorToInputString(sc.new_investment_minor, curr),
               repay: minorToInputString(sc.extra_debt_repay_minor, curr),
@@ -531,7 +643,10 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
               <div
                 key={sc.id}
                 className={`mobile-scenario-card ${isSelected ? 'selected' : ''}`}
-                onClick={() => setSelectedId(sc.id)}
+                onClick={() => {
+                  setSelectedId(sc.id);
+                  markDirty();
+                }}
               >
                 <div className="mobile-scenario-head">
                   <label
@@ -543,7 +658,10 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
                       type="radio"
                       name="selected_scenario_mobile"
                       checked={isSelected}
-                      onChange={() => setSelectedId(sc.id)}
+                      onChange={() => {
+                        setSelectedId(sc.id);
+                        markDirty();
+                      }}
                     />
                     <span>{isSelected ? '已选用方案' : '点击选用'}</span>
                   </label>
@@ -563,6 +681,11 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
                     {stressMinor > 0 && baselineEnding !== null && (
                       <div className="muted" style={{ fontSize: 11 }}>
                         基准 {formatMoney(baselineEnding, curr)}
+                      </div>
+                    )}
+                    {runwayMonths !== null && (
+                      <div className="muted" style={{ fontSize: 11 }}>
+                        安全垫约 {runwayMonths.toFixed(1)} 个月
                       </div>
                     )}
                   </div>
@@ -652,7 +775,10 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, onToast }) => {
             className="textarea"
             rows={3}
             value={decisionReason}
-            onChange={(e) => setDecisionReason(e.target.value)}
+            onChange={(e) => {
+              setDecisionReason(e.target.value);
+              markDirty();
+            }}
             placeholder="例如：明年行业波动较大，优先把现金储备垫高到一年生活费以上，保持温和定投。"
           />
           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>

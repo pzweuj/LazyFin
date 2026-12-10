@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
+	"unicode/utf8"
 
 	"lazyfin/internal/agent"
 	"lazyfin/internal/httpapi"
@@ -61,13 +64,9 @@ func main() {
 	agentClient := agent.NewDynamicClient(envCfg, func(ctx context.Context) agent.TeamConfig {
 		rec, err := st.GetLLMTeamConfig(ctx)
 		if err != nil {
-			return envCfg
+			return agent.TeamConfig{}
 		}
-		tc := agent.TeamConfigFromStore(rec)
-		if !tc.HasAnyConfig() {
-			return envCfg
-		}
-		return tc
+		return agent.TeamConfigFromStore(rec)
 	})
 
 	var staticFS fs.FS
@@ -121,12 +120,25 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func resolveHealthcheckAddr(addr string) string {
+	trimmed := strings.TrimSpace(addr)
+	host, port, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		if strings.HasPrefix(trimmed, ":") {
+			return "127.0.0.1" + trimmed
+		}
+		return trimmed
+	}
+	switch host {
+	case "", "0.0.0.0", "::", "*":
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
 func runHealthcheck() int {
 	addr := envOr("LAZYFIN_ADDR", ":8787")
-	target := addr
-	if strings.HasPrefix(target, ":") {
-		target = "127.0.0.1" + target
-	}
+	target := resolveHealthcheckAddr(addr)
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Get("http://" + target + "/api/health")
 	if err != nil {
@@ -161,7 +173,7 @@ func runResetAuth() int {
 
 func runResetPassword(newPassword string) int {
 	logger := log.New(os.Stdout, "[lazyfin] ", log.LstdFlags)
-	if len(strings.TrimSpace(newPassword)) < 6 {
+	if strings.TrimSpace(newPassword) == "" || utf8.RuneCountInString(newPassword) < 6 {
 		logger.Printf("用法: /lazyfin --reset-password <至少6位新密码>（或设置环境变量 LAZYFIN_RESET_PASSWORD）")
 		return 1
 	}
@@ -175,7 +187,7 @@ func runResetPassword(newPassword string) int {
 	}
 	defer st.Close()
 
-	u, err := st.ResetSingleUserPassword(context.Background(), strings.TrimSpace(newPassword))
+	u, err := st.ResetSingleUserPassword(context.Background(), newPassword)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			logger.Printf("尚未初始化任何用户，请直接打开网页创建账户。")
