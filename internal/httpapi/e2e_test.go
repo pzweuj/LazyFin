@@ -288,6 +288,21 @@ func TestTwoYearEndToEndAcceptanceAndBackupRestore(t *testing.T) {
 	if csvRec.Code != http.StatusOK || !strings.Contains(csvRec.Body.String(), "招行储蓄卡") {
 		t.Fatalf("CSV export failed: %d", csvRec.Code)
 	}
+
+	// 11. Archive 2026 then unarchive back to draft
+	arch26 := doReq(t, srv2, "POST", "/api/years/2026/archive", nil, true)
+	if arch26.Code != http.StatusOK {
+		t.Fatalf("archive 2026 failed: %d %s", arch26.Code, arch26.Body.String())
+	}
+	unarch26 := doReq(t, srv2, "POST", "/api/years/2026/unarchive", nil, true)
+	if unarch26.Code != http.StatusOK {
+		t.Fatalf("unarchive 2026 failed: %d %s", unarch26.Code, unarch26.Body.String())
+	}
+	var unarchDet store.YearDetailResponse
+	_ = json.Unmarshal(unarch26.Body.Bytes(), &unarchDet)
+	if unarchDet.Version.Status != review.StatusDraft || unarchDet.Archive.Status != review.StatusDraft {
+		t.Fatalf("expected unarchived 2026 to revert to draft, got ver=%s arch=%s", unarchDet.Version.Status, unarchDet.Archive.Status)
+	}
 }
 
 func strPtr(s string) *string { return &s }

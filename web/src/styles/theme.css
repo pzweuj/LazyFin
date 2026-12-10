@@ -205,11 +205,29 @@ body,
   overflow-y: auto;
 }
 
+.sidebar.collapsed {
+  display: none;
+}
+
 .brand {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px 6px 8px;
+}
+
+.brand-main {
+  display: flex;
+  align-items: center;
   gap: 10px;
-  padding: 4px 8px 6px;
+  min-width: 0;
+}
+
+.sidebar-collapse-btn {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
 }
 
 .brand-mark {
@@ -531,9 +549,18 @@ body,
   width: 100%;
 }
 
-.workspace-area.drawer-open .main-doc {
+.workspace-area.drawer-open > .chat-drawer {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
+
+.workspace-area.drawer-open > .main-doc {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
   max-width: none;
-  padding: 24px 24px 64px;
+  padding: 22px 24px 64px;
 }
 
 /* ==========================================================================
@@ -591,7 +618,7 @@ body,
 /* KPI Hero Grid */
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
   gap: 14px;
   margin-bottom: 18px;
 }
@@ -655,7 +682,7 @@ body,
 }
 
 .kpi-value {
-  font-size: 28px;
+  font-size: clamp(22px, 2vw, 28px);
   font-weight: 700;
   letter-spacing: -0.025em;
   font-variant-numeric: tabular-nums;
@@ -697,7 +724,7 @@ body,
 /* Charts 2-Column Row */
 .charts-grid {
   display: grid;
-  grid-template-columns: 1.1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: 14px;
   margin-bottom: 20px;
 }
@@ -1116,17 +1143,21 @@ table.ledger-table tfoot td {
   border-top: 1px solid var(--line-hairline);
 }
 
-/* Right-side Agent Review Drawer */
+/* Middle Agent Dialogue Panel (50% split with right Data Workspace) */
 .chat-drawer {
-  width: 430px;
-  flex: 0 0 430px;
-  border-left: 1px solid var(--line-hairline);
+  flex: 1 1 0;
+  min-width: 0;
+  border-right: 1px solid var(--line-hairline);
   background: var(--bg-sidebar);
   display: flex;
   flex-direction: column;
   height: calc(100vh - 52px);
   position: sticky;
   top: 52px;
+}
+
+.chat-drawer.is-hidden {
+  display: none;
 }
 
 .chat-drawer-head {
@@ -1151,6 +1182,12 @@ table.ledger-table tfoot td {
   padding: 14px 18px 16px;
   border-top: 1px solid var(--line-hairline);
   background: var(--bg-sidebar);
+}
+
+.chat-drawer-foot .textarea {
+  resize: vertical;
+  min-height: 74px;
+  max-height: 220px;
 }
 
 .chat-bubble-user {
@@ -1432,7 +1469,7 @@ table.ledger-table tfoot td {
    Multi-Agent Team Settings & Live Roundtable Drawer Styles
    ========================================================================== */
 .modal-card-wide {
-  max-width: 660px;
+  max-width: 720px;
 }
 
 .modal-sticky-head {
@@ -1452,6 +1489,20 @@ table.ledger-table tfoot td {
   gap: 8px;
   flex-wrap: wrap;
   margin-top: 4px;
+}
+
+.modal-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.prompt-textarea {
+  font-size: 12.5px;
+  line-height: 1.6;
+  resize: vertical;
+  min-height: 156px;
 }
 
 .role-switcher-grid {
@@ -1719,6 +1770,39 @@ table.ledger-table tfoot td {
   margin-bottom: 5px;
 }
 
+.team-msg-head-btn {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  text-align: left;
+  margin-bottom: 5px;
+}
+
+.team-msg-card.is-collapsed .team-msg-head-btn {
+  margin-bottom: 3px;
+}
+
+.team-msg-head-btn:hover .team-msg-name {
+  color: var(--accent-primary);
+}
+
+.team-msg-collapsed-preview {
+  font-size: 12px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .team-msg-title {
   display: inline-flex;
   align-items: center;
@@ -1947,11 +2031,19 @@ table.pivot-table tbody tr:hover td:first-child {
   background: var(--bg-hover);
 }
 
-/* Medium Desktop / Tablet: Slide-over Agent Drawer so workspace never gets crushed */
-@media (max-width: 1279px) and (min-width: 769px) {
+/* Medium Desktop (960px - 1279px): keep 50/50 split with slightly slimmer sidebar */
+@media (max-width: 1279px) and (min-width: 960px) {
   .sidebar {
-    width: 214px;
-    flex: 0 0 214px;
+    width: 210px;
+    flex: 0 0 210px;
+  }
+}
+
+/* Narrow Tablet (769px - 959px): Slide-over Agent Panel (only explicit close button dismisses) */
+@media (max-width: 959px) and (min-width: 769px) {
+  .sidebar {
+    width: 204px;
+    flex: 0 0 204px;
   }
 
   .drawer-backdrop {
@@ -1965,12 +2057,17 @@ table.pivot-table tbody tr:hover td:first-child {
   .chat-drawer {
     position: fixed;
     top: 52px;
-    right: 0;
+    left: 0;
     bottom: 0;
     height: calc(100vh - 52px);
-    width: min(460px, 88vw);
+    width: min(500px, 88vw);
+    border-right: 1px solid var(--line-strong);
     z-index: 45;
     box-shadow: var(--shadow-modal);
+  }
+
+  .chat-drawer.is-hidden {
+    display: none;
   }
 }
 
@@ -2368,6 +2465,11 @@ table.pivot-table tbody tr:hover td:first-child {
     top: 0;
     z-index: 50;
     border-left: none;
+    border-right: none;
+  }
+
+  .chat-drawer.is-hidden {
+    display: none;
   }
 
   .chat-drawer-head {
@@ -2414,6 +2516,14 @@ table.pivot-table tbody tr:hover td:first-child {
   .modal-foot-actions {
     flex-direction: column-reverse;
     align-items: stretch;
+  }
+
+  .modal-foot-right {
+    display: flex;
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 8px;
+    width: 100%;
   }
 
   .modal-foot-actions .btn {

@@ -360,3 +360,115 @@ func TestExtractFallbackWithoutResponseFormatAndDeleteAndSubCashflow(t *testing.
 		t.Fatalf("expected CashflowParentName='全年总支出', got %q", prop.Operations[2].CashflowParentName)
 	}
 }
+
+func TestChatPingDropsRejectedMaxTokensAndExtractsSSEOrStreamFallback(t *testing.T) {
+	// Case 1: Gateway rejects max_tokens (e.g. reasoning / newer OpenAI models) AND requires stream=true on /v1/chat/completions
+	var sawNonStream400, sawStreamSuccess bool
+	streamOnlySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, hasMax := body["max_tokens"]; hasMax {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{"message": "Unsupported parameter: 'max_tokens' is not supported"},
+			})
+			return
+		}
+		if stream, _ := body["stream"].(bool); !stream {
+			sawNonStream400 = true
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{"message": "Stream must be set to true"},
+			})
+			return
+		}
+
+		sawStreamSuccess = true
+		w.Header().Set("Content-Type", "text/event-stream")
+		msgs, _ := body["messages"].([]any)
+		sysText := ""
+		if len(msgs) > 0 {
+			if m0, ok := msgs[0].(map[string]any); ok {
+				sysText, _ = m0["content"].(string)
+			}
+		}
+
+		var content string
+		if strings.Contains(sysText, "强制输出格式契约") {
+			content = `<think>先分析一下 {草稿: 1} </think>{"assistant_reply":"已整理招行余额。","operations":[{"kind":"upsert_balance","display_name":"招行储蓄卡","category":"cash","amount":"100000","currency":"CNY","source_quote":"招行10万"}],"questions":[]}`
+		} else {
+			content = "pong"
+		}
+
+		mid := len(content) / 2
+		chunk1, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]string{"content": content[:mid]}}},
+		})
+		chunk2, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]string{"content": content[mid:]}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(chunk1) + "\n\n"))
+		_, _ = w.Write([]byte("data: " + string(chunk2) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer streamOnlySrv.Close()
+
+	client := NewClient(TeamConfig{
+		Decision: AgentConfig{
+			Role:     store.AgentRoleDecision,
+			APIType:  store.APITypeChat,
+			Endpoint: streamOnlySrv.URL + "/v1",
+			APIKey:   "sk-test",
+			Model:    "gpt-5-mini",
+		},
+	})
+
+	testRes := client.TestConnection(context.Background(), store.AgentRoleDecision)
+	if !testRes.OK {
+		t.Fatalf("expected TestConnection to succeed after dropping max_tokens and falling back to stream=true, got: %+v", testRes)
+	}
+	if !sawNonStream400 || !sawStreamSuccess {
+		t.Fatalf("expected non-stream 400 followed by stream=true success (nonStream400=%v, stream=%v)", sawNonStream400, sawStreamSuccess)
+	}
+
+	prop, err := client.Extract(context.Background(), "招行10万", ExtractContext{
+		Year:           2026,
+		VersionID:      "v1",
+		Revision:       1,
+		ReportCurrency: "CNY",
+		Today:          "2026-12-10",
+	})
+	if err != nil {
+		t.Fatalf("expected Extract over stream=true chat fallback to succeed, got: %v", err)
+	}
+	if len(prop.Operations) != 1 || prop.Operations[0].Balance.AmountMinor != 10000000 {
+		t.Fatalf("unexpected operations from streamed chat + think stripping: %+v", prop.Operations)
+	}
+
+	// Case 2: Gateway returns SSE text/event-stream directly even when stream was omitted
+	directSSESrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		c1, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"delta": map[string]string{"content": "ok"}}},
+		})
+		_, _ = w.Write([]byte("data: " + string(c1) + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer directSSESrv.Close()
+
+	directClient := NewClient(TeamConfig{
+		Decision: AgentConfig{
+			Role:     store.AgentRoleDecision,
+			APIType:  store.APITypeChat,
+			Endpoint: directSSESrv.URL + "/v1",
+			APIKey:   "sk-test",
+			Model:    "chat-model",
+		},
+	})
+	if res := directClient.TestConnection(context.Background(), store.AgentRoleDecision); !res.OK {
+		t.Fatalf("expected direct SSE response without stream param to succeed, got: %+v", res)
+	}
+}

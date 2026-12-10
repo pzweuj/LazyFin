@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { AgentAPIType, AgentRole, LLMStatus, LLMTestResult, RoleLLMStatus } from '../types';
+import type { AgentAPIType, AgentRole, LLMStatus, LLMTestResult } from '../types';
 
 interface SettingsModalProps {
   initialTab?: 'llm' | 'account';
@@ -16,13 +16,25 @@ interface RoleFormState {
   endpoint: string;
   api_key: string;
   model: string;
-  system_prompt: string;
+  prompt_text: string;
   has_saved_key: boolean;
   api_key_masked: string;
   default_prompt: string;
   inherited: boolean;
   effective_model: string;
   configured: boolean;
+}
+
+interface RoleSnapshot {
+  api_type: AgentAPIType;
+  endpoint: string;
+  model: string;
+  prompt_text: string;
+}
+
+interface TeamSnapshot {
+  timeoutSec: string;
+  roles: Record<AgentRole, RoleSnapshot>;
 }
 
 const ROLE_ORDER: { role: AgentRole; short: string; badge: string; desc: string }[] = [
@@ -51,7 +63,7 @@ const emptyRoleForm = (): RoleFormState => ({
   endpoint: '',
   api_key: '',
   model: '',
-  system_prompt: '',
+  prompt_text: '',
   has_saved_key: false,
   api_key_masked: '',
   default_prompt: '',
@@ -76,7 +88,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     con: emptyRoleForm(),
   });
   const [timeoutSec, setTimeoutSec] = useState('60');
+  const [savedSnapshot, setSavedSnapshot] = useState<TeamSnapshot | null>(null);
   const [showPromptEditor, setShowPromptEditor] = useState(false);
+  const [showKeyInput, setShowKeyInput] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
   const [savingLLM, setSavingLLM] = useState(false);
   const [testingRole, setTestingRole] = useState<AgentRole | null>(null);
   const [testResults, setTestResults] = useState<Partial<Record<AgentRole, LLMTestResult>>>({});
@@ -89,19 +104,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [pwdError, setPwdError] = useState('');
 
   const hydrateFromStatus = (st: LLMStatus) => {
-    setTimeoutSec(String(st.timeout_seconds || 60));
+    const nextTimeout = String(st.timeout_seconds || 60);
+    setTimeoutSec(nextTimeout);
     const map: Record<AgentRole, RoleFormState> = {
       decision: emptyRoleForm(),
       pro: emptyRoleForm(),
       con: emptyRoleForm(),
     };
+    const snapRoles: Record<AgentRole, RoleSnapshot> = {
+      decision: { api_type: 'chat', endpoint: '', model: '', prompt_text: '' },
+      pro: { api_type: 'chat', endpoint: '', model: '', prompt_text: '' },
+      con: { api_type: 'chat', endpoint: '', model: '', prompt_text: '' },
+    };
     for (const a of st.agents || []) {
+      const apiType: AgentAPIType = a.api_type === 'responses' ? 'responses' : 'chat';
+      const promptText = a.system_prompt || a.default_prompt || '';
       map[a.role] = {
-        api_type: a.api_type === 'responses' ? 'responses' : 'chat',
+        api_type: apiType,
         endpoint: a.endpoint || '',
         api_key: '',
         model: a.model || '',
-        system_prompt: a.system_prompt || '',
+        prompt_text: promptText,
         has_saved_key: a.has_api_key,
         api_key_masked: a.api_key_masked || '',
         default_prompt: a.default_prompt || '',
@@ -109,8 +132,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         effective_model: a.effective_model || '',
         configured: a.configured,
       };
+      snapRoles[a.role] = {
+        api_type: apiType,
+        endpoint: (a.endpoint || '').trim(),
+        model: (a.model || '').trim(),
+        prompt_text: promptText,
+      };
     }
     setRoles(map);
+    setSavedSnapshot({ timeoutSec: nextTimeout, roles: snapRoles });
+    setConfirmClose(false);
   };
 
   useEffect(() => {
@@ -119,6 +150,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .then((st) => hydrateFromStatus(st))
       .catch(() => {});
   }, []);
+
+  const isRoleDirty = (role: AgentRole): boolean => {
+    if (!savedSnapshot) return false;
+    const f = roles[role];
+    const base = savedSnapshot.roles[role];
+    return (
+      f.api_type !== base.api_type ||
+      f.endpoint.trim() !== base.endpoint ||
+      f.model.trim() !== base.model ||
+      f.api_key.trim() !== '' ||
+      f.prompt_text !== base.prompt_text
+    );
+  };
+
+  const isLLMDirty =
+    savedSnapshot !== null &&
+    (timeoutSec.trim() !== savedSnapshot.timeoutSec ||
+      isRoleDirty('decision') ||
+      isRoleDirty('pro') ||
+      isRoleDirty('con'));
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (isLLMDirty) {
+        setConfirmClose(true);
+      } else {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isLLMDirty, onClose]);
+
+  const requestClose = () => {
+    if (isLLMDirty) {
+      setConfirmClose(true);
+      return;
+    }
+    onClose();
+  };
 
   const updateRoleField = <K extends keyof RoleFormState>(
     role: AgentRole,
@@ -129,18 +201,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       ...prev,
       [role]: { ...prev[role], [key]: value },
     }));
+    setConfirmClose(false);
+    if (key === 'api_type' || key === 'endpoint' || key === 'model' || key === 'api_key') {
+      setTestResults((prev) => ({ ...prev, [role]: undefined }));
+    }
   };
 
   const buildSavePayload = (clearKeyForRole?: AgentRole) => {
+    const dec = roles.decision;
     const toInput = (role: AgentRole) => {
       const f = roles[role];
+      const trimmedPrompt = f.prompt_text.trim();
+      const effectivePrompt =
+        trimmedPrompt === '' || trimmedPrompt === f.default_prompt.trim() ? '' : trimmedPrompt;
+      const inheritsAll = role !== 'decision' && !f.endpoint.trim() && !f.model.trim();
       return {
-        api_type: f.api_type,
+        api_type: inheritsAll ? dec.api_type : f.api_type,
         endpoint: f.endpoint.trim(),
         api_key: f.api_key.trim() || undefined,
         clear_api_key: clearKeyForRole === role,
         model: f.model.trim(),
-        system_prompt: f.system_prompt.trim(),
+        system_prompt: effectivePrompt,
       };
     };
     return {
@@ -151,13 +232,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
   };
 
-  const handleSaveLLM = async (clearKeyForRole?: AgentRole) => {
+  const handleSaveLLM = async (clearKeyForRole?: AgentRole, closeAfter = false) => {
     setSavingLLM(true);
     try {
       const updated = await api.saveLLMSettings(buildSavePayload(clearKeyForRole));
       hydrateFromStatus(updated);
       onLLMUpdated(updated);
       onToast(clearKeyForRole ? '已清除该角色的 API Key' : 'Agent 团队模型配置已保存并生效');
+      if (closeAfter) {
+        onClose();
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存配置失败');
     } finally {
@@ -202,6 +286,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ...(dec.api_key ? { api_key: dec.api_key } : {}),
       },
     }));
+    setTestResults((prev) => ({ ...prev, [target]: undefined }));
+    setConfirmClose(false);
     onToast('已填入决策角色的端点与协议，可继续修改模型名称');
   };
 
@@ -235,19 +321,86 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     onLoggedOut();
   };
 
+  const previewRole = (role: AgentRole) => {
+    const f = roles[role];
+    const dec = roles.decision;
+    if (role !== 'decision' && !f.endpoint.trim() && !f.model.trim()) {
+      return {
+        model: dec.model.trim() || f.effective_model,
+        apiType: dec.api_type,
+        inheritedAll: true,
+        inheritedEndpoint: true,
+        configured: dec.configured || (!!dec.endpoint.trim() && !!dec.model.trim()),
+      };
+    }
+    if (role !== 'decision' && !f.endpoint.trim()) {
+      return {
+        model: f.model.trim(),
+        apiType: f.api_type,
+        inheritedAll: false,
+        inheritedEndpoint: true,
+        configured: (!!dec.endpoint.trim() || dec.configured) && !!f.model.trim(),
+      };
+    }
+    return {
+      model: f.model.trim(),
+      apiType: f.api_type,
+      inheritedAll: false,
+      inheritedEndpoint: false,
+      configured: f.configured || (!!f.endpoint.trim() && !!f.model.trim()),
+    };
+  };
+
   const curMeta = ROLE_ORDER.find((r) => r.role === activeRole)!;
   const curForm = roles[activeRole];
+  const curPreview = previewRole(activeRole);
   const curTest = testResults[activeRole];
+  const isPromptEmpty = curForm.prompt_text.trim() === '';
+  const isPromptCustomized =
+    !isPromptEmpty && curForm.prompt_text.trim() !== curForm.default_prompt.trim();
+  const hasEndpointWarning =
+    curForm.endpoint.trim() !== '' && !/^https?:\/\//i.test(curForm.endpoint.trim());
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card modal-card-wide" onClick={(e) => e.stopPropagation()}>
+    <div className="modal-backdrop">
+      <div className="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-label="系统设置">
         <div className="inspector-head modal-sticky-head">
-          <h3 style={{ margin: 0, fontSize: 17 }}>系统设置</h3>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <h3 style={{ margin: 0, fontSize: 17 }}>系统设置</h3>
+            {isLLMDirty && <span className="tag tag-warn">有未保存修改</span>}
+          </div>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={requestClose}>
             关闭
           </button>
         </div>
+
+        {confirmClose && (
+          <div className="notice-strip warn" style={{ marginBottom: 14 }}>
+            <div className="notice-text" style={{ fontSize: 12.5 }}>
+              <strong>Agent 配置有未保存的修改</strong>，直接关闭会丢失当前编辑内容。
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setConfirmClose(false)}
+              >
+                继续编辑
+              </button>
+              <button type="button" className="btn btn-danger-ghost btn-sm" onClick={onClose}>
+                放弃并关闭
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={savingLLM}
+                onClick={() => handleSaveLLM(undefined, true)}
+              >
+                {savingLLM ? '保存中...' : '保存并关闭'}
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="modal-tabs">
           <button
@@ -276,7 +429,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {/* 3-Role Switcher Cards */}
             <div className="role-switcher-grid">
               {ROLE_ORDER.map((r) => {
-                const st = roles[r.role];
+                const pv = previewRole(r.role);
+                const dirty = isRoleDirty(r.role);
                 const isSelected = activeRole === r.role;
                 return (
                   <button
@@ -285,20 +439,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className={`role-tab-card role-${r.role} ${isSelected ? 'active' : ''}`}
                     onClick={() => {
                       setActiveRole(r.role);
-                      setShowPromptEditor(false);
+                      setShowKeyInput(false);
                     }}
                   >
                     <div className="role-tab-top">
-                      <span className="role-tab-name">{r.short}</span>
+                      <span className="role-tab-name">
+                        {r.short}
+                        {dirty && (
+                          <span className="muted" style={{ fontSize: 11, fontWeight: 500, marginLeft: 5 }}>
+                            · 未保存
+                          </span>
+                        )}
+                      </span>
                       <span
-                        className={`status-dot ${st.configured ? 'online' : 'warn'}`}
-                        title={st.configured ? '已就绪' : '待配置'}
+                        className={`status-dot ${pv.configured ? 'online' : 'warn'}`}
+                        title={pv.configured ? '已就绪' : '待配置'}
                       />
                     </div>
                     <div className="role-tab-badge">{r.badge}</div>
                     <div className="role-tab-model">
-                      {st.effective_model || st.model
-                        ? `${st.effective_model || st.model} · ${st.api_type === 'responses' ? 'Responses' : 'Chat'}`
+                      {pv.model
+                        ? `${pv.model} · ${pv.apiType === 'responses' ? 'Responses' : 'Chat'}${pv.inheritedAll ? '（继承）' : ''}`
                         : r.role === 'decision'
                           ? '未配置'
                           : '默认继承决策'}
@@ -335,19 +496,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* OpenAI Protocol Toggle: chat vs responses only */}
               <div className="field">
-                <label>接口协议（OpenAI 兼容）</label>
+                <label>
+                  接口协议（OpenAI 兼容）
+                  {curPreview.inheritedAll && (
+                    <span className="muted" style={{ marginLeft: 6 }}>
+                      当前全量继承决策角色协议（{roles.decision.api_type === 'responses' ? 'Responses' : 'Chat'}）
+                    </span>
+                  )}
+                </label>
                 <div className="pill-group">
                   <button
                     type="button"
-                    className={`pill-btn ${curForm.api_type === 'chat' ? 'active' : ''}`}
+                    className={`pill-btn ${curPreview.apiType === 'chat' ? 'active' : ''}`}
                     onClick={() => updateRoleField(activeRole, 'api_type', 'chat')}
+                    disabled={curPreview.inheritedAll}
+                    title={curPreview.inheritedAll ? '当前端点与模型均留空，默认跟随决策角色协议；填入独立模型或端点后可单独指定' : undefined}
                   >
                     Chat Completions (/chat/completions)
                   </button>
                   <button
                     type="button"
-                    className={`pill-btn ${curForm.api_type === 'responses' ? 'active' : ''}`}
+                    className={`pill-btn ${curPreview.apiType === 'responses' ? 'active' : ''}`}
                     onClick={() => updateRoleField(activeRole, 'api_type', 'responses')}
+                    disabled={curPreview.inheritedAll}
+                    title={curPreview.inheritedAll ? '当前端点与模型均留空，默认跟随决策角色协议；填入独立模型或端点后可单独指定' : undefined}
                   >
                     Responses (/responses)
                   </button>
@@ -357,9 +529,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="field">
                 <label>
                   接口端点 (Endpoint)
-                  {activeRole !== 'decision' && !curForm.endpoint && curForm.inherited && (
+                  {activeRole !== 'decision' && !curForm.endpoint.trim() && (
                     <span className="muted" style={{ marginLeft: 6 }}>
-                      当前继承决策角色端点
+                      当前继承决策角色端点{roles.decision.endpoint.trim() ? `（${roles.decision.endpoint.trim()}）` : ''}
                     </span>
                   )}
                 </label>
@@ -373,6 +545,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       : '留空继承决策端点，或填独立端点'
                   }
                 />
+                {hasEndpointWarning && (
+                  <span className="muted" style={{ fontSize: 11.5, color: 'var(--tv-amber)' }}>
+                    端点通常需要包含协议头，如 https://...
+                  </span>
+                )}
               </div>
 
               <div className="inspector-grid">
@@ -395,19 +572,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       API Key{' '}
                       {curForm.has_saved_key ? `（已保存：${curForm.api_key_masked}）` : '（本地端点可留空）'}
                     </span>
-                    {curForm.has_saved_key && (
-                      <button
-                        type="button"
-                        className="btn btn-danger-ghost btn-sm"
-                        style={{ padding: '0 4px', fontSize: 11.5 }}
-                        onClick={() => handleSaveLLM(activeRole)}
-                      >
-                        清除
-                      </button>
-                    )}
+                    <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                      {curForm.api_key && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ padding: '0 4px', fontSize: 11.5 }}
+                          onClick={() => setShowKeyInput((v) => !v)}
+                        >
+                          {showKeyInput ? '隐藏' : '显示'}
+                        </button>
+                      )}
+                      {curForm.has_saved_key && (
+                        <button
+                          type="button"
+                          className="btn btn-danger-ghost btn-sm"
+                          style={{ padding: '0 4px', fontSize: 11.5 }}
+                          onClick={() => handleSaveLLM(activeRole)}
+                        >
+                          清除
+                        </button>
+                      )}
+                    </span>
                   </label>
                   <input
-                    type="password"
+                    type={showKeyInput ? 'text' : 'password'}
                     className="input"
                     value={curForm.api_key}
                     onChange={(e) => updateRoleField(activeRole, 'api_key', e.target.value)}
@@ -431,37 +620,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onClick={() => setShowPromptEditor((v) => !v)}
                 >
                   {showPromptEditor ? '▾ 收起角色内置提示词' : '▸ 查看 / 微调该角色提示词（已内置默认提示词）'}
-                  {curForm.system_prompt ? ' · 已自定义' : ''}
+                  {isPromptCustomized ? ' · 已自定义' : ''}
                 </button>
                 {showPromptEditor && (
                   <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <textarea
-                      className="textarea"
-                      rows={6}
-                      style={{ fontSize: 12.5, lineHeight: 1.55 }}
-                      value={curForm.system_prompt || curForm.default_prompt}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        updateRoleField(
-                          activeRole,
-                          'system_prompt',
-                          val.trim() === curForm.default_prompt.trim() ? '' : val
-                        );
-                      }}
+                      className="textarea prompt-textarea"
+                      rows={8}
+                      value={curForm.prompt_text}
+                      onChange={(e) => updateRoleField(activeRole, 'prompt_text', e.target.value)}
+                      placeholder="输入自定义角色提示词；若留空，保存后将自动使用系统内置提示词"
                     />
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <span className="muted" style={{ fontSize: 11.5 }}>
-                        {activeRole === 'decision'
-                          ? '系统会自动附带结构化账本提取契约，微调语气不会影响草稿解析。'
-                          : '留空或恢复默认将使用系统内置的角色提示词。'}
+                        {isPromptEmpty
+                          ? '当前已清空，保存后将恢复使用系统内置默认提示词。'
+                          : activeRole === 'decision'
+                            ? '系统会自动附带结构化账本提取契约，微调语气不会影响草稿解析。'
+                            : '可直接修改或清空后粘贴；恢复默认将使用系统内置的角色提示词。'}
                       </span>
-                      {curForm.system_prompt && (
+                      {(isPromptCustomized || isPromptEmpty) && curForm.default_prompt && (
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          onClick={() => updateRoleField(activeRole, 'system_prompt', '')}
+                          onClick={() => updateRoleField(activeRole, 'prompt_text', curForm.default_prompt)}
                         >
-                          恢复内置提示词
+                          {isPromptEmpty ? '填入内置提示词' : '恢复内置提示词'}
                         </button>
                       )}
                     </div>
@@ -480,7 +664,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   max={300}
                   className="input input-num"
                   value={timeoutSec}
-                  onChange={(e) => setTimeoutSec(e.target.value)}
+                  onChange={(e) => {
+                    setTimeoutSec(e.target.value);
+                    setConfirmClose(false);
+                  }}
                 />
               </div>
               <div className="field" style={{ justifyContent: 'flex-end' }}>
@@ -518,14 +705,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               >
                 {testingRole === activeRole ? '测试连接中...' : `保存并测试${curMeta.short}`}
               </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={savingLLM || testingRole !== null}
-                onClick={() => handleSaveLLM()}
-              >
-                {savingLLM ? '保存中...' : '保存团队配置'}
-              </button>
+              <div className="modal-foot-right">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={savingLLM || testingRole !== null}
+                  onClick={() => handleSaveLLM()}
+                >
+                  {savingLLM ? '保存中...' : '保存配置'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={savingLLM || testingRole !== null}
+                  onClick={() => handleSaveLLM(undefined, true)}
+                >
+                  {savingLLM ? '保存中...' : '保存并关闭'}
+                </button>
+              </div>
             </div>
           </div>
         )}

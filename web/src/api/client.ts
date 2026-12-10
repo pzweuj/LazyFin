@@ -167,6 +167,9 @@ export const api = {
   archiveYear: (year: number) =>
     request<YearDetailResponse>(`/api/years/${year}/archive`, { method: 'POST' }),
 
+  unarchiveYear: (year: number) =>
+    request<YearDetailResponse>(`/api/years/${year}/unarchive`, { method: 'POST' }),
+
   deleteYear: (year: number) =>
     request<{ deleted: boolean; year: number }>(`/api/years/${year}`, { method: 'DELETE' }),
 

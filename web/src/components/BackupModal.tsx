@@ -10,6 +10,7 @@ interface BackupModalProps {
 
 export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onRestored, onToast }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const backdropDownRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -49,7 +50,18 @@ export const BackupModal: React.FC<BackupModalProps> = ({ onClose, onRestored, o
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropDownRef.current = false;
+      }}
+    >
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="inspector-head">
           <h3 style={{ margin: 0, fontSize: 17 }}>数据备份与恢复</h3>

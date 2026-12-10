@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { YearDetailResponse, YearOverviewItem } from '../types';
 import {
@@ -61,8 +61,10 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
 
   const [notes, setNotes] = useState(version.notes || '');
   const [archiving, setArchiving] = useState(false);
+  const [unarchiving, setUnarchiving] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [confirmDeleteYear, setConfirmDeleteYear] = useState(false);
+  const deleteBackdropDownRef = useRef(false);
   const [quickFXRequest, setQuickFXRequest] = useState<{ currency: string; seq: number } | null>(
     null
   );
@@ -92,6 +94,19 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
       onToast(err instanceof Error ? err.message : '归档失败');
     } finally {
       setArchiving(false);
+    }
+  };
+
+  const handleUnarchive = async () => {
+    setUnarchiving(true);
+    try {
+      const updated = await api.unarchiveYear(year);
+      onDetailChange(updated);
+      onToast(`${year} 年度报告已取消归档，恢复为可编辑草稿`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '取消归档失败');
+    } finally {
+      setUnarchiving(false);
     }
   };
 
@@ -253,10 +268,21 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
               {archiving ? '归档中...' : '保存年度报告'}
             </button>
           )}
+          {!isViewingOldVersion && version.status === 'archived' && (
+            <button
+              type="button"
+              className="btn"
+              disabled={unarchiving}
+              onClick={handleUnarchive}
+              title="将当前已归档报告恢复为可编辑草稿"
+            >
+              {unarchiving ? '处理中...' : '取消归档'}
+            </button>
+          )}
           {!isViewingOldVersion && (
             <button type="button" className="btn btn-primary" onClick={onOpenChat}>
               <IconTeam size={15} />
-              Agent 决策团队
+              Agent 对话
             </button>
           )}
         </div>
@@ -492,7 +518,7 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
                 >
                   导出表格
                 </button>
-                {version.status === 'draft' && (
+                {version.status === 'draft' ? (
                   <button
                     type="button"
                     className="btn btn-primary"
@@ -500,6 +526,15 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
                     onClick={handleArchive}
                   >
                     {archiving ? '归档中...' : '保存年度报告'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={unarchiving}
+                    onClick={handleUnarchive}
+                  >
+                    {unarchiving ? '处理中...' : '取消归档'}
                   </button>
                 )}
               </div>
@@ -510,7 +545,18 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
 
       {/* Delete Year Confirmation Modal */}
       {confirmDeleteYear && (
-        <div className="modal-backdrop" onClick={() => setConfirmDeleteYear(false)}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            deleteBackdropDownRef.current = e.target === e.currentTarget;
+          }}
+          onClick={(e) => {
+            if (deleteBackdropDownRef.current && e.target === e.currentTarget) {
+              setConfirmDeleteYear(false);
+            }
+            deleteBackdropDownRef.current = false;
+          }}
+        >
           <div className="modal-card" style={{ maxWidth: 440 }} onClick={(e) => e.stopPropagation()}>
             <div className="inspector-head">
               <h3 style={{ margin: 0, fontSize: 16 }}>确认删除 {year} 年度档案？</h3>

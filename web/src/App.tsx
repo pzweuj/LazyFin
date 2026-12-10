@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
 import { AgentDrawer } from './components/AgentDrawer';
 import { AnnualReviewPage } from './components/AnnualReviewPage';
@@ -9,6 +9,7 @@ import {
   IconDatabase,
   IconLedger,
   IconMoon,
+  IconPanelLeft,
   IconPivot,
   IconPlan,
   IconRefresh,
@@ -41,7 +42,16 @@ export const App: React.FC = () => {
   const [yearDetail, setYearDetail] = useState<YearDetailResponse | null>(null);
   const [loadingYear, setLoadingYear] = useState(false);
 
-  const [chatOpen, setChatOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem('lazyfin_sidebar_collapsed') === 'true';
+  });
+  const [chatOpen, setChatOpen] = useState<boolean>(() => {
+    const saved = localStorage.getItem('lazyfin_chat_open');
+    if (saved === 'true') return true;
+    if (saved === 'false') return false;
+    return typeof window !== 'undefined' ? window.innerWidth > 959 : true;
+  });
+  const [chatSessionKey, setChatSessionKey] = useState(0);
   const [selectedRowId, setSelectedRowId] = useState<string | null>(null);
   const [syncingFX, setSyncingFX] = useState(false);
 
@@ -51,6 +61,7 @@ export const App: React.FC = () => {
 
   // Modals
   const [showNewYearModal, setShowNewYearModal] = useState(false);
+  const newYearBackdropDownRef = useRef(false);
   const [newYearInput, setNewYearInput] = useState<string>(String(new Date().getFullYear()));
   const [newYearCurr, setNewYearCurr] = useState<string>('CNY');
   const [showBackupModal, setShowBackupModal] = useState(false);
@@ -71,6 +82,14 @@ export const App: React.FC = () => {
       metaTheme.setAttribute('content', theme === 'dark' ? '#131722' : '#fcfbf8');
     }
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem('lazyfin_sidebar_collapsed', String(sidebarCollapsed));
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    localStorage.setItem('lazyfin_chat_open', String(chatOpen));
+  }, [chatOpen]);
 
   useEffect(() => {
     if (!toast) return;
@@ -171,9 +190,9 @@ export const App: React.FC = () => {
 
   const handleYearDeleted = async (deletedYear: number) => {
     setSelectedRowId(null);
-    setChatOpen(false);
     setYearDetail(null);
     setActiveYear(null);
+    setChatSessionKey((k) => k + 1);
     await loadOverview();
     showToast(`已删除 ${deletedYear} 年度档案`);
   };
@@ -266,16 +285,27 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
-      {/* Desktop Watchlist-Style Sidebar */}
-      <aside className="sidebar" aria-label="主导航">
+      {/* Desktop Watchlist-Style Collapsible Sidebar */}
+      <aside className={`sidebar${sidebarCollapsed ? ' collapsed' : ''}`} aria-label="主导航" aria-hidden={sidebarCollapsed}>
         <div className="brand">
-          <div className="brand-mark">
-            <BrandLogo size={26} />
+          <div className="brand-main">
+            <div className="brand-mark">
+              <BrandLogo size={26} />
+            </div>
+            <div>
+              <div className="brand-name">LazyFin</div>
+              <div className="brand-sub">年度个人财务工作台</div>
+            </div>
           </div>
-          <div>
-            <div className="brand-name">LazyFin</div>
-            <div className="brand-sub">年度个人财务工作台</div>
-          </div>
+          <button
+            type="button"
+            className="icon-btn sidebar-collapse-btn"
+            onClick={() => setSidebarCollapsed(true)}
+            title="收起左侧边栏"
+            aria-label="收起左侧边栏"
+          >
+            <IconPanelLeft size={15} />
+          </button>
         </div>
 
         <nav className="nav-section">
@@ -517,6 +547,18 @@ export const App: React.FC = () => {
       <div className="app-body">
         <header className="topbar">
           <div className="topbar-left">
+            {sidebarCollapsed && (
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ flexShrink: 0 }}
+                onClick={() => setSidebarCollapsed(false)}
+                title="展开左侧边栏"
+                aria-label="展开左侧边栏"
+              >
+                <IconPanelLeft size={15} />
+              </button>
+            )}
             {activeYear !== null && hasForeignContext ? (
               <>
                 <span className="muted" style={{ fontSize: 12, fontWeight: 600 }}>
@@ -583,10 +625,10 @@ export const App: React.FC = () => {
                 type="button"
                 className={`status-pill ${chatOpen ? 'active' : ''}`}
                 onClick={() => setChatOpen((v) => !v)}
-                title="打开/收起正反方与决策 Agent 团队"
+                title="打开/收起 Agent 对话区"
               >
                 <IconTeam size={13} />
-                <span>{chatOpen ? '收起团队' : 'Agent 团队'}</span>
+                <span>{chatOpen ? '收起对话' : 'Agent 对话'}</span>
               </button>
             )}
 
@@ -623,7 +665,30 @@ export const App: React.FC = () => {
           </div>
         </header>
 
-        <div className={`workspace-area ${chatOpen ? 'drawer-open' : ''}`}>
+        <div className={`workspace-area ${chatOpen && activeYear !== null && yearDetail ? 'drawer-open' : ''}`}>
+          {/* Middle: Agent Dialogue Panel (50% when open) */}
+          {activeYear !== null && yearDetail && overview && (
+            <>
+              {chatOpen && <div className="drawer-backdrop" aria-hidden="true" />}
+              <AgentDrawer
+                key={`${activeYear}-${chatSessionKey}`}
+                isOpen={chatOpen}
+                year={activeYear}
+                detail={yearDetail}
+                llm={overview.llm}
+                cloudConsentAck={overview.cloud_llm_consent_ack}
+                onAckCloudConsent={handleAckCloudConsent}
+                onOpenLLMSettings={() => setSettingsTab('llm')}
+                onApplied={(detail, count) => {
+                  handleDetailChange(detail);
+                  showToast(`已确认写入 ${count} 项修改到草稿`);
+                }}
+                onClose={() => setChatOpen(false)}
+              />
+            </>
+          )}
+
+          {/* Far Right: Financial Data Workspace (50% when Agent open) */}
           <main className="main-doc">
             {/* Blank First-Time Welcome */}
             {overview && years.length === 0 && (
@@ -749,25 +814,6 @@ export const App: React.FC = () => {
               <PlanPage baseYear={activeYear} onToast={showToast} />
             )}
           </main>
-
-          {chatOpen && activeYear !== null && yearDetail && overview && (
-            <>
-              <div className="drawer-backdrop" onClick={() => setChatOpen(false)} aria-hidden="true" />
-              <AgentDrawer
-                year={activeYear}
-                detail={yearDetail}
-                llm={overview.llm}
-                cloudConsentAck={overview.cloud_llm_consent_ack}
-                onAckCloudConsent={handleAckCloudConsent}
-                onOpenLLMSettings={() => setSettingsTab('llm')}
-                onApplied={(detail, count) => {
-                  handleDetailChange(detail);
-                  showToast(`已确认写入 ${count} 项修改到草稿`);
-                }}
-                onClose={() => setChatOpen(false)}
-              />
-            </>
-          )}
         </div>
       </div>
 
@@ -824,7 +870,18 @@ export const App: React.FC = () => {
 
       {/* Create New Year Modal */}
       {showNewYearModal && (
-        <div className="modal-backdrop" onClick={() => setShowNewYearModal(false)}>
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => {
+            newYearBackdropDownRef.current = e.target === e.currentTarget;
+          }}
+          onClick={(e) => {
+            if (newYearBackdropDownRef.current && e.target === e.currentTarget) {
+              setShowNewYearModal(false);
+            }
+            newYearBackdropDownRef.current = false;
+          }}
+        >
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="inspector-head">
               <h3 style={{ margin: 0, fontSize: 17 }}>建立年度档案</h3>
@@ -898,7 +955,7 @@ export const App: React.FC = () => {
           onClose={() => setShowBackupModal(false)}
           onRestored={async (nextAuth) => {
             setSelectedRowId(null);
-            setChatOpen(false);
+            setChatSessionKey((k) => k + 1);
             if (nextAuth) {
               setAuth(nextAuth);
               if (!nextAuth.authenticated) {

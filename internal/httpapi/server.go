@@ -149,6 +149,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/years/{year}", s.handleDeleteYear)
 	s.mux.HandleFunc("PUT /api/years/{year}/currency", s.handleUpdateYearCurrency)
 	s.mux.HandleFunc("POST /api/years/{year}/archive", s.handleArchiveYear)
+	s.mux.HandleFunc("POST /api/years/{year}/unarchive", s.handleUnarchiveYear)
 	s.mux.HandleFunc("POST /api/years/{year}/discard-draft", s.handleDiscardDraft)
 	s.mux.HandleFunc("PUT /api/years/{year}/notes", s.handleUpdateNotes)
 	s.mux.HandleFunc("PUT /api/years/{year}/savings", s.handleUpdateSavings)
@@ -450,6 +451,20 @@ func (s *Server) handleArchiveYear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detail, err := s.store.ArchiveYear(r.Context(), year)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleUnarchiveYear(w http.ResponseWriter, r *http.Request) {
+	year, err := parseYearParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效年份")
+		return
+	}
+	detail, err := s.store.UnarchiveYear(r.Context(), year)
 	if err != nil {
 		writeStoreError(w, err)
 		return

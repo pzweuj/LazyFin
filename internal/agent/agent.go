@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -249,25 +250,31 @@ func normalizeEndpointBase(raw string) string {
 }
 
 func buildProtocolURL(endpoint, apiType string) string {
-	ep := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	ep := strings.TrimSpace(endpoint)
+	query := ""
+	if idx := strings.Index(ep, "?"); idx >= 0 {
+		query = ep[idx:]
+		ep = ep[:idx]
+	}
+	ep = strings.TrimRight(ep, "/")
 	lower := strings.ToLower(ep)
 	switch store.NormalizeAPIType(apiType) {
 	case store.APITypeResponses:
 		if strings.HasSuffix(lower, "/responses") {
-			return ep
+			return ep + query
 		}
 		if strings.HasSuffix(lower, "/chat/completions") {
 			ep = strings.TrimRight(ep[:len(ep)-len("/chat/completions")], "/")
 		}
-		return ep + "/responses"
+		return ep + "/responses" + query
 	default:
 		if strings.HasSuffix(lower, "/chat/completions") {
-			return ep
+			return ep + query
 		}
 		if strings.HasSuffix(lower, "/responses") {
 			ep = strings.TrimRight(ep[:len(ep)-len("/responses")], "/")
 		}
-		return ep + "/chat/completions"
+		return ep + "/chat/completions" + query
 	}
 }
 
@@ -792,10 +799,38 @@ func (c *Client) RunTeamTurn(ctx context.Context, userMessage string, ec Extract
 
 type upstreamStatusError struct {
 	StatusCode int
+	Detail     string
 }
 
 func (e *upstreamStatusError) Error() string {
+	if e.Detail != "" {
+		return fmt.Sprintf("upstream HTTP %d: %s", e.StatusCode, e.Detail)
+	}
 	return fmt.Sprintf("upstream HTTP %d", e.StatusCode)
+}
+
+type upstreamPayloadError struct {
+	Message string
+}
+
+func (e *upstreamPayloadError) Error() string {
+	return e.Message
+}
+
+type chatFormatError struct {
+	Message string
+}
+
+func (e *chatFormatError) Error() string {
+	return e.Message
+}
+
+type chatCallOptions struct {
+	includeOptional bool
+	maxTokens       int
+	isPing          bool
+	stream          bool
+	mergeSystem     bool
 }
 
 // callModel invokes strictly OpenAI-compatible chat (/chat/completions) or responses (/responses).
@@ -809,25 +844,108 @@ func (c *Client) callModel(
 ) (string, error) {
 	apiType := store.NormalizeAPIType(cfg.APIType)
 	if apiType == store.APITypeResponses {
-		text, err := c.callResponses(ctx, cfg, timeout, systemPrompt, userPrompt, useJSONFormat, pingMaxTokens)
-		if err != nil && useJSONFormat && isParamRejectError(err) {
-			return c.callResponses(ctx, cfg, timeout, systemPrompt, userPrompt, false, pingMaxTokens)
+		text, err := c.callResponses(ctx, cfg, timeout, systemPrompt, userPrompt, useJSONFormat, pingMaxTokens, false)
+		if err != nil && isRetryableProtocolError(err) && (useJSONFormat || pingMaxTokens > 0) {
+			text, err = c.callResponses(ctx, cfg, timeout, systemPrompt, userPrompt, false, 0, false)
+		}
+		if err != nil && isRetryableProtocolError(err) {
+			if streamText, streamErr := c.callResponses(ctx, cfg, timeout, systemPrompt, userPrompt, false, 0, true); streamErr == nil {
+				return streamText, nil
+			}
 		}
 		return text, err
 	}
 
-	text, err := c.callChatCompletions(ctx, cfg, timeout, systemPrompt, userPrompt, useJSONFormat, pingMaxTokens, true)
-	if err != nil && isParamRejectError(err) {
-		// Retry once without optional response_format/temperature for strict OpenAI-compatible models/gateways.
-		return c.callChatCompletions(ctx, cfg, timeout, systemPrompt, userPrompt, false, pingMaxTokens, false)
+	isPing := pingMaxTokens > 0
+	text, err := c.callChatCompletions(ctx, cfg, timeout, systemPrompt, userPrompt, useJSONFormat, chatCallOptions{
+		includeOptional: true,
+		maxTokens:       pingMaxTokens,
+		isPing:          isPing,
+		stream:          false,
+	})
+	if err == nil {
+		return text, nil
 	}
-	return text, err
+	if !isRetryableProtocolError(err) {
+		return "", err
+	}
+
+	mergeSystem := mentionsSystemRoleError(err)
+
+	// Retry 1: strip optional params (temperature / response_format / max_tokens) for strict models/gateways.
+	text2, err2 := c.callChatCompletions(ctx, cfg, timeout, systemPrompt, userPrompt, false, chatCallOptions{
+		includeOptional: false,
+		maxTokens:       0,
+		isPing:          isPing,
+		stream:          false,
+		mergeSystem:     mergeSystem,
+	})
+	if err2 == nil {
+		return text2, nil
+	}
+	if !isRetryableProtocolError(err2) {
+		return "", err2
+	}
+	if mentionsSystemRoleError(err2) {
+		mergeSystem = true
+	}
+
+	// Retry 2: fallback to streaming SSE ("stream": true) for proxies/relays that reject non-stream chat completions.
+	text3, err3 := c.callChatCompletions(ctx, cfg, timeout, systemPrompt, userPrompt, false, chatCallOptions{
+		includeOptional: false,
+		maxTokens:       0,
+		isPing:          isPing,
+		stream:          true,
+		mergeSystem:     mergeSystem,
+	})
+	if err3 == nil {
+		return text3, nil
+	}
+	return "", preferInformativeError(err3, err2)
 }
 
-func isParamRejectError(err error) bool {
+func isRetryableProtocolError(err error) bool {
 	var statusErr *upstreamStatusError
-	return errors.As(err, &statusErr) &&
-		(statusErr.StatusCode == http.StatusBadRequest || statusErr.StatusCode == http.StatusUnprocessableEntity)
+	if errors.As(err, &statusErr) {
+		switch statusErr.StatusCode {
+		case http.StatusBadRequest,
+			http.StatusUnprocessableEntity,
+			http.StatusInternalServerError,
+			http.StatusBadGateway:
+			return true
+		default:
+			return false
+		}
+	}
+	var payloadErr *upstreamPayloadError
+	if errors.As(err, &payloadErr) {
+		return true
+	}
+	var fmtErr *chatFormatError
+	return errors.As(err, &fmtErr)
+}
+
+func mentionsSystemRoleError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "system") &&
+		(strings.Contains(lower, "role") || strings.Contains(lower, "unsupported") || strings.Contains(lower, "not allowed"))
+}
+
+func preferInformativeError(primary, fallback error) error {
+	if primary == nil {
+		return fallback
+	}
+	if fallback == nil {
+		return primary
+	}
+	var pStatus, fStatus *upstreamStatusError
+	if errors.As(primary, &pStatus) && pStatus.Detail == "" && errors.As(fallback, &fStatus) && fStatus.Detail != "" {
+		return fallback
+	}
+	return primary
 }
 
 func (c *Client) callChatCompletions(
@@ -836,49 +954,167 @@ func (c *Client) callChatCompletions(
 	timeout time.Duration,
 	systemPrompt, userPrompt string,
 	useJSONFormat bool,
-	pingMaxTokens int,
-	includeOptional bool,
+	opts chatCallOptions,
 ) (string, error) {
-	reqBody := map[string]any{
-		"model": cfg.Model,
-		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userPrompt},
-		},
+	messages := make([]map[string]string, 0, 2)
+	if opts.mergeSystem || strings.TrimSpace(systemPrompt) == "" {
+		combined := strings.TrimSpace(userPrompt)
+		if strings.TrimSpace(systemPrompt) != "" {
+			combined = strings.TrimSpace(systemPrompt) + "\n\n" + combined
+		}
+		messages = append(messages, map[string]string{"role": "user", "content": combined})
+	} else {
+		messages = append(messages,
+			map[string]string{"role": "system", "content": systemPrompt},
+			map[string]string{"role": "user", "content": userPrompt},
+		)
 	}
-	if pingMaxTokens > 0 {
-		reqBody["max_tokens"] = pingMaxTokens
-	} else if includeOptional {
+
+	reqBody := map[string]any{
+		"model":    cfg.Model,
+		"messages": messages,
+	}
+	if opts.stream {
+		reqBody["stream"] = true
+	}
+	if opts.maxTokens > 0 {
+		reqBody["max_tokens"] = opts.maxTokens
+	} else if opts.includeOptional && !opts.isPing {
 		reqBody["temperature"] = 0.2
 		if useJSONFormat {
 			reqBody["response_format"] = map[string]string{"type": "json_object"}
 		}
 	}
 
+	accept := "application/json, text/event-stream"
+	if opts.stream {
+		accept = "text/event-stream, application/json"
+	}
+
 	endpoint := buildProtocolURL(cfg.Endpoint, store.APITypeChat)
-	bodyBytes, err := c.postJSON(ctx, endpoint, cfg.APIKey, timeout, reqBody)
+	bodyBytes, contentType, err := c.postJSON(ctx, endpoint, cfg.APIKey, timeout, reqBody, accept)
 	if err != nil {
 		return "", err
 	}
 
+	return parseChatCompletionsResponse(bodyBytes, contentType, opts.isPing)
+}
+
+func parseChatCompletionsResponse(bodyBytes []byte, contentType string, isPing bool) (string, error) {
+	if isSSEResponse(bodyBytes, contentType) {
+		return parseChatCompletionsSSE(bodyBytes, isPing)
+	}
+
 	var apiResp struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
 		Choices []struct {
 			Message struct {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
+			Delta struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"delta"`
+			Text string `json:"text"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(bodyBytes, &apiResp); err != nil {
-		return "", fmt.Errorf("模型响应格式异常，请确认接口符合 OpenAI Chat Completions 协议")
+		return "", &chatFormatError{Message: "模型响应格式异常，请确认接口符合 OpenAI Chat Completions 协议"}
+	}
+	if apiResp.Error != nil && strings.TrimSpace(apiResp.Error.Message) != "" && len(apiResp.Choices) == 0 {
+		return "", &upstreamPayloadError{Message: sanitizeUpstreamDetail(apiResp.Error.Message)}
 	}
 	if len(apiResp.Choices) == 0 {
-		return "", fmt.Errorf("模型未返回有效内容")
+		if strings.TrimSpace(apiResp.Message) != "" {
+			return "", &upstreamPayloadError{Message: sanitizeUpstreamDetail(apiResp.Message)}
+		}
+		return "", &chatFormatError{Message: "模型未返回有效内容"}
 	}
 	text := extractChatContent(apiResp.Choices[0].Message.Content)
-	if strings.TrimSpace(text) == "" && pingMaxTokens == 0 {
+	if text == "" {
+		text = extractChatContent(apiResp.Choices[0].Delta.Content)
+	}
+	if text == "" {
+		text = apiResp.Choices[0].Text
+	}
+	if strings.TrimSpace(text) == "" && !isPing {
 		return "", fmt.Errorf("模型返回内容为空")
 	}
 	return text, nil
+}
+
+func parseChatCompletionsSSE(bodyBytes []byte, isPing bool) (string, error) {
+	var sb strings.Builder
+	sawChoices := false
+	scanner := bufio.NewScanner(bytes.NewReader(bodyBytes))
+	scanner.Buffer(make([]byte, 0, 64*1024), 2<<20)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Choices []struct {
+				Delta struct {
+					Content json.RawMessage `json:"content"`
+				} `json:"delta"`
+				Message struct {
+					Content json.RawMessage `json:"content"`
+				} `json:"message"`
+				Text string `json:"text"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			continue
+		}
+		if chunk.Error != nil && strings.TrimSpace(chunk.Error.Message) != "" && len(chunk.Choices) == 0 {
+			return "", &upstreamPayloadError{Message: sanitizeUpstreamDetail(chunk.Error.Message)}
+		}
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+		sawChoices = true
+		part := extractChatContent(chunk.Choices[0].Delta.Content)
+		if part == "" {
+			part = extractChatContent(chunk.Choices[0].Message.Content)
+		}
+		if part == "" {
+			part = chunk.Choices[0].Text
+		}
+		if part != "" {
+			sb.WriteString(part)
+		}
+	}
+
+	if !sawChoices {
+		return "", &chatFormatError{Message: "模型流式响应中未包含有效的 Chat Completions 数据块"}
+	}
+	text := sb.String()
+	if strings.TrimSpace(text) == "" && !isPing {
+		return "", fmt.Errorf("模型返回内容为空")
+	}
+	return text, nil
+}
+
+func isSSEResponse(bodyBytes []byte, contentType string) bool {
+	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		return true
+	}
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(bodyBytes, []byte("\xef\xbb\xbf")))
+	return bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:"))
 }
 
 func extractChatContent(raw json.RawMessage) string {
@@ -891,14 +1127,26 @@ func extractChatContent(raw json.RawMessage) string {
 		return str
 	}
 	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type string          `json:"type"`
+		Text json.RawMessage `json:"text"`
 	}
 	if err := json.Unmarshal(trimmed, &parts); err == nil {
 		var sb strings.Builder
 		for _, p := range parts {
-			if p.Text != "" {
-				sb.WriteString(p.Text)
+			tTrim := bytes.TrimSpace(p.Text)
+			if len(tTrim) == 0 || string(tTrim) == "null" {
+				continue
+			}
+			var tStr string
+			if err := json.Unmarshal(tTrim, &tStr); err == nil {
+				sb.WriteString(tStr)
+				continue
+			}
+			var tObj struct {
+				Value string `json:"value"`
+			}
+			if err := json.Unmarshal(tTrim, &tObj); err == nil && tObj.Value != "" {
+				sb.WriteString(tObj.Value)
 			}
 		}
 		return sb.String()
@@ -913,11 +1161,15 @@ func (c *Client) callResponses(
 	systemPrompt, userPrompt string,
 	useJSONFormat bool,
 	pingMaxTokens int,
+	stream bool,
 ) (string, error) {
 	reqBody := map[string]any{
 		"model":        cfg.Model,
 		"instructions": systemPrompt,
 		"input":        userPrompt,
+	}
+	if stream {
+		reqBody["stream"] = true
 	}
 	if pingMaxTokens > 0 {
 		reqBody["max_output_tokens"] = pingMaxTokens
@@ -927,20 +1179,96 @@ func (c *Client) callResponses(
 		}
 	}
 
+	accept := "application/json, text/event-stream"
+	if stream {
+		accept = "text/event-stream, application/json"
+	}
+
 	endpoint := buildProtocolURL(cfg.Endpoint, store.APITypeResponses)
-	bodyBytes, err := c.postJSON(ctx, endpoint, cfg.APIKey, timeout, reqBody)
+	bodyBytes, contentType, err := c.postJSON(ctx, endpoint, cfg.APIKey, timeout, reqBody, accept)
 	if err != nil {
 		return "", err
 	}
 
+	if isSSEResponse(bodyBytes, contentType) {
+		text, ok, sseErr := extractResponsesSSE(bodyBytes)
+		if sseErr != nil {
+			return "", sseErr
+		}
+		if !ok {
+			return "", &chatFormatError{Message: "模型响应格式异常，请确认接口符合 OpenAI Responses 协议"}
+		}
+		if strings.TrimSpace(text) == "" && pingMaxTokens == 0 {
+			return "", fmt.Errorf("模型未返回有效文本内容")
+		}
+		return text, nil
+	}
+
+	if errMsg := extractJSONErrorMessage(bodyBytes); errMsg != "" {
+		return "", &upstreamPayloadError{Message: errMsg}
+	}
+
 	text, ok := extractResponsesContent(bodyBytes)
 	if !ok {
-		return "", fmt.Errorf("模型响应格式异常，请确认接口符合 OpenAI Responses 协议")
+		return "", &chatFormatError{Message: "模型响应格式异常，请确认接口符合 OpenAI Responses 协议"}
 	}
 	if strings.TrimSpace(text) == "" && pingMaxTokens == 0 {
 		return "", fmt.Errorf("模型未返回有效文本内容")
 	}
 	return text, nil
+}
+
+func extractResponsesSSE(bodyBytes []byte) (string, bool, error) {
+	var deltas strings.Builder
+	var completedText string
+	found := false
+
+	scanner := bufio.NewScanner(bytes.NewReader(bodyBytes))
+	scanner.Buffer(make([]byte, 0, 64*1024), 2<<20)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var ev struct {
+			Type  string `json:"type"`
+			Delta string `json:"delta"`
+			Text  string `json:"text"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Response json.RawMessage `json:"response"`
+		}
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			continue
+		}
+		if ev.Error != nil && strings.TrimSpace(ev.Error.Message) != "" {
+			return "", false, &upstreamPayloadError{Message: sanitizeUpstreamDetail(ev.Error.Message)}
+		}
+		if ev.Type == "response.output_text.delta" && ev.Delta != "" {
+			found = true
+			deltas.WriteString(ev.Delta)
+		} else if ev.Type == "response.output_text.done" && ev.Text != "" && deltas.Len() == 0 {
+			found = true
+			deltas.WriteString(ev.Text)
+		} else if len(ev.Response) > 0 {
+			if txt, ok := extractResponsesContent(ev.Response); ok {
+				found = true
+				if strings.TrimSpace(txt) != "" {
+					completedText = txt
+				}
+			}
+		}
+	}
+
+	if deltas.Len() > 0 {
+		return deltas.String(), true, nil
+	}
+	return completedText, found, nil
 }
 
 func extractResponsesContent(bodyBytes []byte) (string, bool) {
@@ -975,10 +1303,10 @@ func extractResponsesContent(bodyBytes []byte) (string, bool) {
 	return "", foundStructure
 }
 
-func (c *Client) postJSON(ctx context.Context, endpoint, apiKey string, timeout time.Duration, body map[string]any) ([]byte, error) {
+func (c *Client) postJSON(ctx context.Context, endpoint, apiKey string, timeout time.Duration, body map[string]any, accept string) ([]byte, string, error) {
 	payloadBytes, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if timeout <= 0 {
 		timeout = 60 * time.Second
@@ -988,27 +1316,112 @@ func (c *Client) postJSON(ctx context.Context, endpoint, apiKey string, timeout 
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return nil, fmt.Errorf("读取模型响应失败: %w", err)
+		return nil, "", fmt.Errorf("读取模型响应失败: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &upstreamStatusError{StatusCode: resp.StatusCode}
+		return nil, "", &upstreamStatusError{
+			StatusCode: resp.StatusCode,
+			Detail:     extractUpstreamErrorDetail(bodyBytes),
+		}
 	}
-	return bodyBytes, nil
+	return bodyBytes, resp.Header.Get("Content-Type"), nil
+}
+
+func extractJSONErrorMessage(bodyBytes []byte) string {
+	var parsed struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Detail  string `json:"detail"`
+		Message string `json:"message"`
+		Output  any    `json:"output"`
+		Choices any    `json:"choices"`
+	}
+	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+		return ""
+	}
+	if parsed.Output != nil || parsed.Choices != nil {
+		return ""
+	}
+	if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
+		return sanitizeUpstreamDetail(parsed.Error.Message)
+	}
+	if strings.TrimSpace(parsed.Message) != "" {
+		return sanitizeUpstreamDetail(parsed.Message)
+	}
+	if strings.TrimSpace(parsed.Detail) != "" {
+		return sanitizeUpstreamDetail(parsed.Detail)
+	}
+	return ""
+}
+
+func extractUpstreamErrorDetail(bodyBytes []byte) string {
+	trimmed := strings.TrimSpace(string(bodyBytes))
+	if trimmed == "" {
+		return ""
+	}
+	var parsed struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if err := json.Unmarshal(bodyBytes, &parsed); err == nil {
+		if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
+			return sanitizeUpstreamDetail(parsed.Error.Message)
+		}
+		if strings.TrimSpace(parsed.Message) != "" {
+			return sanitizeUpstreamDetail(parsed.Message)
+		}
+		if strings.TrimSpace(parsed.Detail) != "" {
+			return sanitizeUpstreamDetail(parsed.Detail)
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "<!doctype") || strings.HasPrefix(lower, "<html") {
+		return ""
+	}
+	return sanitizeUpstreamDetail(trimmed)
+}
+
+func sanitizeUpstreamDetail(raw string) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if s == "" {
+		return ""
+	}
+	// Redact any secret token echoed back by an upstream gateway.
+	fields := strings.Split(s, " ")
+	for i, f := range fields {
+		clean := strings.Trim(f, `"'.,:;()[]`)
+		if strings.HasPrefix(clean, "sk-") && len(clean) > 10 {
+			fields[i] = strings.Replace(f, clean, "sk-••••", 1)
+		}
+	}
+	s = strings.Join(fields, " ")
+	runes := []rune(s)
+	if len(runes) > 180 {
+		return string(runes[:180]) + "…"
+	}
+	return s
 }
 
 func apiTypeLabel(t string) string {
@@ -1028,18 +1441,30 @@ func formatFriendlyRoleError(roleName string, err error) error {
 	}
 	var statusErr *upstreamStatusError
 	if errors.As(err, &statusErr) {
+		detailSuffix := ""
+		if statusErr.Detail != "" {
+			detailSuffix = "（" + statusErr.Detail + "）"
+		}
 		switch statusErr.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
-			return fmt.Errorf("%s鉴权失败（HTTP %d），请检查该角色的 API Key", prefix, statusErr.StatusCode)
+			return fmt.Errorf("%s鉴权失败（HTTP %d），请检查该角色的 API Key%s", prefix, statusErr.StatusCode, detailSuffix)
 		case http.StatusNotFound:
-			return fmt.Errorf("%s端点或模型名称不存在（HTTP 404），请检查端点地址、接口类型与 Model 名称", prefix)
+			return fmt.Errorf("%s端点或模型名称不存在（HTTP 404），请检查端点地址、接口类型与 Model 名称%s", prefix, detailSuffix)
 		case http.StatusTooManyRequests:
-			return fmt.Errorf("%s触发限流或额度不足（HTTP 429），请稍后重试", prefix)
+			return fmt.Errorf("%s触发限流或额度不足（HTTP 429），请稍后重试%s", prefix, detailSuffix)
 		case http.StatusBadRequest, http.StatusUnprocessableEntity:
-			return fmt.Errorf("%s拒绝了请求参数（HTTP %d），请确认所选接口类型（Chat / Responses）与模型匹配", prefix, statusErr.StatusCode)
+			return fmt.Errorf("%s拒绝了请求参数（HTTP %d），请确认所选接口类型（Chat / Responses）与模型匹配%s", prefix, statusErr.StatusCode, detailSuffix)
 		default:
-			return fmt.Errorf("%s模型服务暂时异常（HTTP %d），请稍后重试", prefix, statusErr.StatusCode)
+			return fmt.Errorf("%s模型服务暂时异常（HTTP %d），请稍后重试%s", prefix, statusErr.StatusCode, detailSuffix)
 		}
+	}
+	var payloadErr *upstreamPayloadError
+	if errors.As(err, &payloadErr) {
+		return fmt.Errorf("%s模型接口返回错误：%s", prefix, payloadErr.Message)
+	}
+	var fmtErr *chatFormatError
+	if errors.As(err, &fmtErr) {
+		return fmt.Errorf("%s%s", prefix, fmtErr.Message)
 	}
 	return fmt.Errorf("%s无法连接模型服务，请检查网络与端点地址（%v）", prefix, err)
 }
@@ -1508,6 +1933,19 @@ func rawNumToString(raw json.RawMessage) (string, error) {
 
 func extractJSONObject(s string) string {
 	s = strings.TrimSpace(s)
+	// Strip <think>...</think> reasoning blocks if a reasoning model emitted them before JSON.
+	for {
+		lower := strings.ToLower(s)
+		startThink := strings.Index(lower, "<think>")
+		if startThink < 0 {
+			break
+		}
+		endThink := strings.Index(lower[startThink:], "</think>")
+		if endThink < 0 {
+			break
+		}
+		s = strings.TrimSpace(s[:startThink] + s[startThink+endThink+len("</think>"):])
+	}
 	if strings.HasPrefix(s, "```") {
 		lines := strings.Split(s, "\n")
 		if len(lines) >= 2 {

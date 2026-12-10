@@ -21,6 +21,7 @@ import {
 import { IconChevronDown, IconSettings, IconTeam } from './Icons';
 
 interface AgentDrawerProps {
+  isOpen?: boolean;
   year: number;
   detail: YearDetailResponse;
   llm: LLMStatus;
@@ -44,6 +45,7 @@ const formatSec = (ms?: number) => {
 const apiBadge = (apiType?: string) => (apiType === 'responses' ? 'Responses' : 'Chat');
 
 export const AgentDrawer: React.FC<AgentDrawerProps> = ({
+  isOpen = true,
   year,
   detail,
   llm,
@@ -67,8 +69,10 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
   } | null>(null);
   const [liveMessages, setLiveMessages] = useState<RoleMessage[]>([]);
 
-  // Expand/collapse Pro & Con debate cards per historical turn
+  // Expand/collapse Pro & Con debate cards per historical & live turn
   const [expandedDebates, setExpandedDebates] = useState<Record<string, boolean>>({});
+  const [expandedRoles, setExpandedRoles] = useState<Record<string, boolean>>({});
+  const [liveDebateOpen, setLiveDebateOpen] = useState(true);
 
   const [activeProposal, setActiveProposal] = useState<{
     turnId: string;
@@ -155,6 +159,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
     setErrorMsg('');
     setPendingUserMsg(text);
     setLiveMessages([]);
+    setLiveDebateOpen(true);
     setSpeakingRole({ role: 'pro', name: '正方 · 进取视角' });
     scrollToBottom();
 
@@ -262,26 +267,48 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
     }
   };
 
-  const renderRoleCard = (msg: RoleMessage, key: string) => (
-    <div key={key} className={`team-msg-card team-role-${msg.role}`}>
-      <div className="team-msg-head">
-        <div className="team-msg-title">
-          <span className={`role-pill role-pill-${msg.role}`}>{msg.stance}</span>
-          <span className="team-msg-name">{msg.name}</span>
-        </div>
-        <div className="team-msg-meta">
-          {msg.model && <span className="team-model-chip">{msg.model}</span>}
-          <span className="team-proto-chip">{apiBadge(msg.api_type)}</span>
-          {msg.duration_ms > 0 && <span className="muted">{formatSec(msg.duration_ms)}</span>}
-        </div>
+  const renderRoleCard = (msg: RoleMessage, key: string) => {
+    const isCardOpen = expandedRoles[key] ?? true;
+    const toggleCard = () =>
+      setExpandedRoles((prev) => ({ ...prev, [key]: !(prev[key] ?? true) }));
+
+    return (
+      <div key={key} className={`team-msg-card team-role-${msg.role}${isCardOpen ? '' : ' is-collapsed'}`}>
+        <button
+          type="button"
+          className="team-msg-head-btn"
+          onClick={toggleCard}
+          aria-expanded={isCardOpen}
+          title={isCardOpen ? `折叠${msg.stance}观点` : `展开${msg.stance}观点`}
+        >
+          <div className="team-msg-title">
+            <span className={`role-pill role-pill-${msg.role}`}>{msg.stance}</span>
+            <span className="team-msg-name">{msg.name}</span>
+          </div>
+          <div className="team-msg-meta">
+            {msg.model && <span className="team-model-chip">{msg.model}</span>}
+            <span className="team-proto-chip">{apiBadge(msg.api_type)}</span>
+            {msg.duration_ms > 0 && <span className="muted">{formatSec(msg.duration_ms)}</span>}
+            <IconChevronDown
+              size={13}
+              className={isCardOpen ? 'chevron-rotated' : ''}
+            />
+          </div>
+        </button>
+        {isCardOpen ? (
+          msg.error ? (
+            <div className="team-msg-error">{msg.error}</div>
+          ) : (
+            <div className="team-msg-content">{msg.content}</div>
+          )
+        ) : (
+          <div className="team-msg-collapsed-preview">
+            {msg.error ? msg.error : msg.content}
+          </div>
+        )}
       </div>
-      {msg.error ? (
-        <div className="team-msg-error">{msg.error}</div>
-      ) : (
-        <div className="team-msg-content">{msg.content}</div>
-      )}
-    </div>
-  );
+    );
+  };
 
   const selectedCount =
     activeProposal?.proposal.operations.filter((o) => o.selected).length || 0;
@@ -289,7 +316,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
   const roster = llm.agents || [];
 
   return (
-    <aside className="chat-drawer" aria-label="Agent 决策团队对话">
+    <aside className={`chat-drawer${isOpen ? '' : ' is-hidden'}`} aria-label="Agent 决策团队对话" aria-hidden={!isOpen}>
       <div className="chat-drawer-head">
         <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
           <div className="drawer-team-icon">
@@ -311,8 +338,13 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
           >
             <IconSettings size={14} />
           </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
-            关闭
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={onClose}
+            title="收起对话区（保留当前输入与未提交草稿）"
+          >
+            收起
           </button>
         </div>
       </div>
@@ -469,13 +501,33 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
           <div className="chat-turn-group">
             <div className="chat-bubble-user">{pendingUserMsg}</div>
 
-            {liveMessages.length > 0 && (
+            {liveMessages.some((m) => m.role !== 'decision') && (
               <div className="team-debate-block">
-                <div className="team-debate-list" style={{ paddingTop: 8 }}>
-                  {liveMessages
-                    .filter((m) => m.role !== 'decision')
-                    .map((m, idx) => renderRoleCard(m, `live-${m.role}-${idx}`))}
-                </div>
+                <button
+                  type="button"
+                  className="team-debate-toggle"
+                  onClick={() => setLiveDebateOpen((v) => !v)}
+                >
+                  <span>
+                    正反方轮流讨论（
+                    {liveMessages
+                      .filter((m) => m.role !== 'decision')
+                      .map((m) => m.stance)
+                      .join(' → ')}
+                    ）
+                  </span>
+                  <IconChevronDown
+                    size={14}
+                    className={liveDebateOpen ? 'chevron-rotated' : ''}
+                  />
+                </button>
+                {liveDebateOpen && (
+                  <div className="team-debate-list">
+                    {liveMessages
+                      .filter((m) => m.role !== 'decision')
+                      .map((m, idx) => renderRoleCard(m, `live-${m.role}-${idx}`))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -819,14 +871,21 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                         <select
                           className="select"
                           value={op.cashflow.currency}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextCurr = e.target.value;
+                            const raw = numDrafts[op.op_id] ?? '';
+                            const m = inputStringToMinor(raw, nextCurr);
                             updateOp(op.op_id, (cur) => ({
                               ...cur,
                               cashflow: cur.cashflow
-                                ? { ...cur.cashflow, currency: e.target.value }
+                                ? {
+                                    ...cur.cashflow,
+                                    currency: nextCurr,
+                                    ...(m !== null ? { amount_minor: m } : {}),
+                                  }
                                 : undefined,
-                            }))
-                          }
+                            }));
+                          }}
                           aria-label="收支币种"
                         >
                           {CURRENCY_OPTIONS.map((c) => (

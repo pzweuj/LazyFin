@@ -479,3 +479,89 @@ func TestMigration3BackfillsLegacyArchivedVersions(t *testing.T) {
 		t.Fatalf("unexpected ver-4 draft after backfill: %+v", byID["ver-4"])
 	}
 }
+
+func TestUnarchiveYearRevertsToEditableDraftAndClearsFrozenConversions(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "unarchive.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	fakeNow := time.Date(2026, 12, 10, 10, 0, 0, 0, time.Local)
+	st.nowFn = func() time.Time { return fakeNow }
+
+	ctx := context.Background()
+	if _, err := st.EnsureYearArchive(ctx, 2026, "CNY"); err != nil {
+		t.Fatalf("ensure 2026: %v", err)
+	}
+	if _, err := st.UpsertFXRate(ctx, 2026, FXRateInput{
+		FromCurrency: "USD", ToCurrency: "CNY", RateMicro: 7_000_000, RateDate: "2026-12-10", Source: "手工",
+	}); err != nil {
+		t.Fatalf("fx: %v", err)
+	}
+	if _, err := st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		DisplayName: "美股账户", Platform: "盈透", ItemType: "asset", Category: "stock",
+		AmountMinor: 1000 * 100, Currency: "USD", ValuationDate: "2026-12-10", Confirmed: true,
+	}); err != nil {
+		t.Fatalf("add usd balance: %v", err)
+	}
+
+	// Archive v1 -> frozen at 7.00 (7,000 CNY)
+	arch1, err := st.ArchiveYear(ctx, 2026)
+	if err != nil || arch1.Version.Status != review.StatusArchived || arch1.Summary.NetWorthMinor != 7000*100 {
+		t.Fatalf("archive v1 failed: %+v err=%v", arch1.Version, err)
+	}
+
+	// Unarchive v1 -> becomes editable draft with nil latest_archived_version_id and dynamic FX conversion
+	unarch1, err := st.UnarchiveYear(ctx, 2026)
+	if err != nil {
+		t.Fatalf("unarchive v1 failed: %v", err)
+	}
+	if unarch1.Archive.Status != review.StatusDraft || unarch1.Archive.LatestArchivedVersionID != nil {
+		t.Fatalf("expected draft archive with nil LatestArchivedVersionID, got %+v", unarch1.Archive)
+	}
+	if unarch1.Version.Status != review.StatusDraft || unarch1.Version.ArchiveDate != "" || unarch1.Version.DailySeq != 0 || unarch1.Version.VersionLabel != "草稿" {
+		t.Fatalf("unexpected unarchived v1 version: %+v", unarch1.Version)
+	}
+
+	// Updating FX rate must immediately recompute net worth without forking v2!
+	updFX, err := st.UpsertFXRate(ctx, 2026, FXRateInput{
+		FromCurrency: "USD", ToCurrency: "CNY", RateMicro: 7_200_000, RateDate: "2026-12-10", Source: "手工",
+	})
+	if err != nil {
+		t.Fatalf("update fx after unarchive: %v", err)
+	}
+	if updFX.Version.VersionNo != 1 || updFX.Summary.NetWorthMinor != 7200*100 {
+		t.Fatalf("expected direct draft update on v1 with 720000 net worth, got v%d nw=%d", updFX.Version.VersionNo, updFX.Summary.NetWorthMinor)
+	}
+
+	// Re-archive v1 -> succeeds cleanly as 第1版, then edit -> v2 -> archive v2 -> unarchive v2 keeps v1 as LatestArchivedVersionID!
+	reArch1, err := st.ArchiveYear(ctx, 2026)
+	if err != nil || reArch1.Version.DailySeq != 1 || reArch1.Version.VersionLabel != "2026-12-10 第1版" {
+		t.Fatalf("re-archive v1 failed: %+v err=%v", reArch1.Version, err)
+	}
+	v2Draft, err := st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		ID: reArch1.Balances[0].ID, AccountID: reArch1.Balances[0].AccountID,
+		DisplayName: "美股账户", Platform: "盈透", ItemType: "asset", Category: "stock",
+		AmountMinor: 2000 * 100, Currency: "USD", ValuationDate: "2026-12-10", Confirmed: true,
+	})
+	if err != nil || v2Draft.Version.VersionNo != 2 {
+		t.Fatalf("fork v2 failed: %+v err=%v", v2Draft.Version, err)
+	}
+	arch2, err := st.ArchiveYear(ctx, 2026)
+	if err != nil || arch2.Version.DailySeq != 2 {
+		t.Fatalf("archive v2 failed: %+v err=%v", arch2.Version, err)
+	}
+
+	unarch2, err := st.UnarchiveYear(ctx, 2026)
+	if err != nil {
+		t.Fatalf("unarchive v2 failed: %v", err)
+	}
+	if unarch2.Version.Status != review.StatusDraft || unarch2.Version.VersionLabel != "修订草稿" {
+		t.Fatalf("unexpected unarchived v2 version: %+v", unarch2.Version)
+	}
+	if unarch2.Archive.LatestArchivedVersionID == nil || *unarch2.Archive.LatestArchivedVersionID != reArch1.Version.ID {
+		t.Fatalf("expected LatestArchivedVersionID to fall back to v1 (%s), got %v", reArch1.Version.ID, unarch2.Archive.LatestArchivedVersionID)
+	}
+}

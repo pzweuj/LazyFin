@@ -603,6 +603,101 @@ func (s *Store) ArchiveYear(ctx context.Context, year int) (YearDetailResponse, 
 	return s.GetYearDetail(ctx, year, ver.ID)
 }
 
+// UnarchiveYear reverts the current archived version back into an editable draft state and clears frozen conversions.
+func (s *Store) UnarchiveYear(ctx context.Context, year int) (YearDetailResponse, error) {
+	s.mu.Lock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+
+	archive, err := getArchiveTx(ctx, tx, year)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+	ver, err := getVersionTx(ctx, tx, archive.CurrentVersionID)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+	if ver.Status == review.StatusDraft {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return s.GetYearDetail(ctx, year, ver.ID)
+	}
+
+	now := s.nowISO()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE balance_items
+		SET frozen_fx_rate_micro = NULL, frozen_converted_minor = NULL, updated_at = ?
+		WHERE version_id = ?
+	`, now, ver.ID); err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE cashflow_items
+		SET frozen_fx_rate_micro = NULL, frozen_converted_minor = NULL, updated_at = ?
+		WHERE version_id = ?
+	`, now, ver.ID); err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE archive_versions
+		SET status = 'draft', archive_date = '', daily_seq = 0, archived_at = NULL, updated_at = ?
+		WHERE id = ?
+	`, now, ver.ID); err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+
+	var prevArchID sql.NullString
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM archive_versions
+		WHERE year = ? AND status = 'archived' AND id != ?
+		ORDER BY version_no DESC
+		LIMIT 1
+	`, year, ver.ID).Scan(&prevArchID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+
+	var latestArch any = nil
+	if prevArchID.Valid && strings.TrimSpace(prevArchID.String) != "" {
+		latestArch = prevArchID.String
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE annual_archives
+		SET status = 'draft', latest_archived_version_id = ?, updated_at = ?
+		WHERE year = ?
+	`, latestArch, now, year); err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+	s.mu.Unlock()
+
+	return s.GetYearDetail(ctx, year, ver.ID)
+}
+
 type draftForkMaps struct {
 	Forked      bool
 	BalanceIDs  map[string]string
