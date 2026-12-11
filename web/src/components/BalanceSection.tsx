@@ -16,6 +16,16 @@ import {
   todayISO,
 } from '../utils/format';
 import { IconRefresh } from './Icons';
+import { SortableTh } from './SortableTh';
+import {
+  compareNumber,
+  compareText,
+  minorToMajorNumber,
+  nextSortState,
+  type SortState,
+} from '../utils/sort';
+
+type BalanceSortKey = 'name' | 'platform' | 'category' | 'note' | 'date' | 'orig' | 'conv';
 
 interface BalanceSectionProps {
   detail: YearDetailResponse;
@@ -77,6 +87,11 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
   const [fxDate, setFxDate] = useState(todayISO());
   const [fxSource, setFxSource] = useState('手工录入');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [sort, setSort] = useState<SortState<BalanceSortKey> | null>(null);
+
+  const handleSort = (key: BalanceSortKey) => {
+    setSort((prev) => nextSortState(prev, key));
+  };
 
   const openQuickFX = (currency: string) => {
     setFxFrom(currency);
@@ -98,7 +113,7 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
     setNoteDraft('');
   }, [year, version.id]);
 
-  // Organize balances in parent -> children order for clean visual hierarchy
+  // Organize balances in parent -> children order, preserving parent-child grouping when sorted
   const orderedBalances = useMemo(() => {
     const parents = balances.filter((b) => !b.parent_item_id);
     const childrenByParent = new Map<string, BalanceItem[]>();
@@ -109,25 +124,98 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
         childrenByParent.set(b.parent_item_id, arr);
       }
     }
-    const list: { item: BalanceItem; isChild: boolean; hasChildren: boolean }[] = [];
+
+    const signedConvFor = (b: BalanceItem, children?: BalanceItem[]): number | null => {
+      if (!b.missing_fx && b.converted_minor !== undefined) {
+        return b.item_type === 'liability' ? -b.converted_minor : b.converted_minor;
+      }
+      if (children && children.length > 0) {
+        let sum = 0;
+        let hasAny = false;
+        for (const ch of children) {
+          if (!ch.missing_fx && ch.converted_minor !== undefined) {
+            sum += ch.item_type === 'liability' ? -ch.converted_minor : ch.converted_minor;
+            hasAny = true;
+          }
+        }
+        return hasAny ? sum : null;
+      }
+      return null;
+    };
+
+    const compareItem = (
+      a: BalanceItem,
+      b: BalanceItem,
+      aChildren?: BalanceItem[],
+      bChildren?: BalanceItem[]
+    ): number => {
+      if (!sort) return 0;
+      const { key, dir } = sort;
+      switch (key) {
+        case 'name':
+          return compareText(a.display_name, b.display_name, dir);
+        case 'platform':
+          return compareText(
+            [a.platform, a.market].filter(Boolean).join(' · '),
+            [b.platform, b.market].filter(Boolean).join(' · '),
+            dir
+          );
+        case 'category':
+          return compareText(categoryLabel(a.category), categoryLabel(b.category), dir);
+        case 'note':
+          return compareText(a.note, b.note, dir);
+        case 'date':
+          return compareText(a.valuation_date, b.valuation_date, dir);
+        case 'orig': {
+          const sa = minorToMajorNumber(
+            a.item_type === 'liability' ? -a.amount_minor : a.amount_minor,
+            a.currency
+          );
+          const sb = minorToMajorNumber(
+            b.item_type === 'liability' ? -b.amount_minor : b.amount_minor,
+            b.currency
+          );
+          return compareNumber(sa, sb, dir);
+        }
+        case 'conv':
+          return compareNumber(signedConvFor(a, aChildren), signedConvFor(b, bChildren), dir);
+      }
+    };
+
+    const groups: { parent: BalanceItem; children: BalanceItem[]; isOrphanChild?: boolean }[] = [];
     const seen = new Set<string>();
     for (const p of parents) {
-      const ch = childrenByParent.get(p.id) || [];
-      list.push({ item: p, isChild: false, hasChildren: ch.length > 0 });
-      seen.add(p.id);
-      for (const c of ch) {
-        list.push({ item: c, isChild: true, hasChildren: false });
-        seen.add(c.id);
+      const ch = [...(childrenByParent.get(p.id) || [])];
+      if (sort && ch.length > 1) {
+        ch.sort((a, b) => compareItem(a, b));
       }
+      groups.push({ parent: p, children: ch });
+      seen.add(p.id);
+      for (const c of ch) seen.add(c.id);
     }
     // Defensive fallback: never silently hide an item if an unexpected orphan link exists
     for (const b of balances) {
       if (!seen.has(b.id)) {
-        list.push({ item: b, isChild: Boolean(b.parent_item_id), hasChildren: false });
+        groups.push({ parent: b, children: [], isOrphanChild: Boolean(b.parent_item_id) });
+      }
+    }
+    if (sort && groups.length > 1) {
+      groups.sort((ga, gb) => compareItem(ga.parent, gb.parent, ga.children, gb.children));
+    }
+
+    const list: { item: BalanceItem; isChild: boolean; hasChildren: boolean }[] = [];
+    for (const g of groups) {
+      list.push({
+        item: g.parent,
+        isChild: Boolean(g.isOrphanChild),
+        hasChildren: g.children.length > 0,
+      });
+      for (const c of g.children) {
+        list.push({ item: c, isChild: true, hasChildren: false });
       }
     }
     return list;
-  }, [balances]);
+  }, [balances, sort]);
 
   const hasForeignItems = useMemo(
     () =>
@@ -644,13 +732,19 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
             <table className="ledger-table">
               <thead>
                 <tr>
-                  <th>账户 / 项目</th>
-                  <th>平台与市场</th>
-                  <th>类别与状态</th>
-                  <th>备注</th>
-                  <th>估值日</th>
-                  <th className="num">原币金额</th>
-                  <th className="num">折算 ({reportCurr})</th>
+                  <SortableTh label="账户 / 项目" sortKey="name" sort={sort} onSort={handleSort} />
+                  <SortableTh label="平台与市场" sortKey="platform" sort={sort} onSort={handleSort} />
+                  <SortableTh label="类别与状态" sortKey="category" sort={sort} onSort={handleSort} />
+                  <SortableTh label="备注" sortKey="note" sort={sort} onSort={handleSort} />
+                  <SortableTh label="估值日" sortKey="date" sort={sort} onSort={handleSort} />
+                  <SortableTh label="原币金额" sortKey="orig" sort={sort} onSort={handleSort} align="right" />
+                  <SortableTh
+                    label={`折算 (${reportCurr})`}
+                    sortKey="conv"
+                    sort={sort}
+                    onSort={handleSort}
+                    align="right"
+                  />
                 </tr>
               </thead>
               <tbody>

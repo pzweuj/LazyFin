@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import type { PivotCell, PivotRequest, PivotResult, YearOverviewItem } from '../types';
 import {
@@ -8,6 +8,16 @@ import {
   formatMoney,
   formatRateMicro,
 } from '../utils/format';
+import {
+  compareNumber,
+  compareText,
+  minorToMajorNumber,
+  nextSortState,
+  type SortState,
+} from '../utils/sort';
+import { SortableTh } from './SortableTh';
+
+type DrillSortKey = 'year' | 'name' | 'platform' | 'category' | 'date' | 'orig' | 'conv';
 
 interface PivotPageProps {
   years: YearOverviewItem[];
@@ -35,6 +45,16 @@ export const PivotPage: React.FC<PivotPageProps> = ({
     title: string;
     cell: PivotCell;
   } | null>(null);
+  const [pivotSort, setPivotSort] = useState<SortState<string> | null>(null);
+  const [drillSort, setDrillSort] = useState<SortState<DrillSortKey> | null>(null);
+
+  const handlePivotSort = (key: string) => {
+    setPivotSort((prev) => nextSortState(prev, key));
+  };
+
+  const handleDrillSort = (key: DrillSortKey) => {
+    setDrillSort((prev) => nextSortState(prev, key));
+  };
 
   const isSingleYearBalanceMode = req.metric !== 'cashflow' && req.col_dim !== 'year';
   const fallbackYear = activeYear ?? years[0]?.year;
@@ -64,6 +84,13 @@ export const PivotPage: React.FC<PivotPageProps> = ({
         if (!mounted) return;
         setResult(res);
         setSelectedDrill(null);
+        setDrillSort(null);
+        setPivotSort((prev) => {
+          if (!prev) return null;
+          if (prev.key === '__row_label') return prev;
+          if (prev.key === '__row_total') return res.show_row_totals ? prev : null;
+          return res.columns.some((c) => c.key === prev.key) ? prev : null;
+        });
       })
       .catch((err) => {
         if (mounted) onToast(err instanceof Error ? err.message : '透视加载失败');
@@ -193,6 +220,73 @@ export const PivotPage: React.FC<PivotPageProps> = ({
             : '类别';
 
   const targetCurrencyOptions = buildCurrencyOptions(...years.map((y) => y.report_currency));
+
+  const sortedPivotRows = useMemo(() => {
+    if (!result) return [];
+    const rows = [...result.rows];
+    if (!pivotSort) return rows;
+    const { key, dir } = pivotSort;
+    rows.sort((a, b) => {
+      if (key === '__row_label') {
+        return compareText(a.label, b.label, dir);
+      }
+      if (key === '__row_total') {
+        const va = minorToMajorNumber(
+          a.row_total?.amount_minor,
+          a.row_total?.currency || result.report_currency
+        );
+        const vb = minorToMajorNumber(
+          b.row_total?.amount_minor,
+          b.row_total?.currency || result.report_currency
+        );
+        return compareNumber(va, vb, dir);
+      }
+      const ca = a.cells[key];
+      const cb = b.cells[key];
+      const va = minorToMajorNumber(ca?.amount_minor, ca?.currency || result.report_currency);
+      const vb = minorToMajorNumber(cb?.amount_minor, cb?.currency || result.report_currency);
+      return compareNumber(va, vb, dir);
+    });
+    return rows;
+  }, [result, pivotSort]);
+
+  const sortedDrillItems = useMemo(() => {
+    const items = [...(selectedDrill?.cell.items || [])];
+    if (!drillSort) return items;
+    const { key, dir } = drillSort;
+    const drillConvCurr = selectedDrill?.cell.currency || result?.report_currency || 'CNY';
+    items.sort((a, b) => {
+      switch (key) {
+        case 'year':
+          return compareNumber(a.year, b.year, dir);
+        case 'name':
+          return compareText(a.display_name, b.display_name, dir);
+        case 'platform':
+          return compareText(
+            [a.platform, a.market].filter(Boolean).join(' · '),
+            [b.platform, b.market].filter(Boolean).join(' · '),
+            dir
+          );
+        case 'category':
+          return compareText(categoryLabel(a.category), categoryLabel(b.category), dir);
+        case 'date':
+          return compareText(a.valuation_date, b.valuation_date, dir);
+        case 'orig':
+          return compareNumber(
+            minorToMajorNumber(a.amount_minor, a.currency),
+            minorToMajorNumber(b.amount_minor, b.currency),
+            dir
+          );
+        case 'conv':
+          return compareNumber(
+            a.missing_fx ? null : minorToMajorNumber(a.converted_minor, drillConvCurr),
+            b.missing_fx ? null : minorToMajorNumber(b.converted_minor, drillConvCurr),
+            dir
+          );
+      }
+    });
+    return items;
+  }, [selectedDrill, drillSort, result?.report_currency]);
 
   return (
     <div>
@@ -409,19 +503,35 @@ export const PivotPage: React.FC<PivotPageProps> = ({
             <table className="ledger-table pivot-table">
               <thead>
                 <tr>
-                  <th>{rowDimHeaderLabel}</th>
+                  <SortableTh
+                    label={rowDimHeaderLabel}
+                    sortKey="__row_label"
+                    sort={pivotSort}
+                    onSort={handlePivotSort}
+                  />
                   {result.columns.map((col) => (
-                    <th key={col.key} className="num">
-                      {col.label}
-                    </th>
+                    <SortableTh
+                      key={col.key}
+                      label={col.label}
+                      sortKey={col.key}
+                      sort={pivotSort}
+                      onSort={handlePivotSort}
+                      align="right"
+                    />
                   ))}
                   {result.show_row_totals && (
-                    <th className="num">行小计 ({result.report_currency})</th>
+                    <SortableTh
+                      label={`行小计 (${result.report_currency})`}
+                      sortKey="__row_total"
+                      sort={pivotSort}
+                      onSort={handlePivotSort}
+                      align="right"
+                    />
                   )}
                 </tr>
               </thead>
               <tbody>
-                {result.rows.map((row) => (
+                {sortedPivotRows.map((row) => (
                   <tr key={row.key}>
                     <td style={{ fontWeight: 600 }}>
                       {req.row_dim === 'category' && req.metric !== 'cashflow' ? (
@@ -563,19 +673,23 @@ export const PivotPage: React.FC<PivotPageProps> = ({
             <table className="ledger-table">
               <thead>
                 <tr>
-                  <th>年份</th>
-                  <th>项目 / 账户</th>
-                  <th>平台 / 市场</th>
-                  <th>类别与状态</th>
-                  <th>估值日</th>
-                  <th className="num">原币金额</th>
-                  <th className="num">
-                    折算 ({selectedDrill.cell.currency || result?.report_currency || 'CNY'})
-                  </th>
+                  <SortableTh label="年份" sortKey="year" sort={drillSort} onSort={handleDrillSort} />
+                  <SortableTh label="项目 / 账户" sortKey="name" sort={drillSort} onSort={handleDrillSort} />
+                  <SortableTh label="平台 / 市场" sortKey="platform" sort={drillSort} onSort={handleDrillSort} />
+                  <SortableTh label="类别与状态" sortKey="category" sort={drillSort} onSort={handleDrillSort} />
+                  <SortableTh label="估值日" sortKey="date" sort={drillSort} onSort={handleDrillSort} />
+                  <SortableTh label="原币金额" sortKey="orig" sort={drillSort} onSort={handleDrillSort} align="right" />
+                  <SortableTh
+                    label={`折算 (${selectedDrill.cell.currency || result?.report_currency || 'CNY'})`}
+                    sortKey="conv"
+                    sort={drillSort}
+                    onSort={handleDrillSort}
+                    align="right"
+                  />
                 </tr>
               </thead>
               <tbody>
-                {selectedDrill.cell.items?.map((it) => {
+                {sortedDrillItems.map((it) => {
                   const drillConvCurr =
                     selectedDrill.cell.currency || result?.report_currency || 'CNY';
                   return (

@@ -10,6 +10,16 @@ import {
   inputStringToMinor,
   minorToInputString,
 } from '../utils/format';
+import {
+  compareNumber,
+  compareText,
+  minorToMajorNumber,
+  nextSortState,
+  type SortState,
+} from '../utils/sort';
+import { SortableTh } from './SortableTh';
+
+type CashflowSortKey = 'name' | 'category' | 'months' | 'orig' | 'conv';
 
 interface CashflowSectionProps {
   detail: YearDetailResponse;
@@ -46,6 +56,11 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
   const [cfQuote, setCfQuote] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copyingPrior, setCopyingPrior] = useState(false);
+  const [sort, setSort] = useState<SortState<CashflowSortKey> | null>(null);
+
+  const handleSort = (key: CashflowSortKey) => {
+    setSort((prev) => nextSortState(prev, key));
+  };
 
   const orderedCashflows = useMemo(() => {
     const parents = cashflows.filter((c) => !c.parent_item_id);
@@ -57,23 +72,66 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
         byParent.set(c.parent_item_id, arr);
       }
     }
-    const list: { item: CashflowItem; isChild: boolean }[] = [];
+
+    const compareCF = (a: CashflowItem, b: CashflowItem): number => {
+      if (!sort) return 0;
+      const { key, dir } = sort;
+      const signA = a.direction === 'expense' ? -1 : 1;
+      const signB = b.direction === 'expense' ? -1 : 1;
+      switch (key) {
+        case 'name':
+          return compareText(a.name, b.name, dir);
+        case 'category':
+          return compareText(
+            `${directionLabel(a.direction)} · ${categoryLabel(a.category)}`,
+            `${directionLabel(b.direction)} · ${categoryLabel(b.category)}`,
+            dir
+          );
+        case 'months':
+          return compareNumber(a.months_covered ?? 12, b.months_covered ?? 12, dir);
+        case 'orig':
+          return compareNumber(
+            minorToMajorNumber(a.amount_minor * signA, a.currency),
+            minorToMajorNumber(b.amount_minor * signB, b.currency),
+            dir
+          );
+        case 'conv': {
+          const ca = !a.missing_fx && a.converted_minor !== undefined ? a.converted_minor * signA : null;
+          const cb = !b.missing_fx && b.converted_minor !== undefined ? b.converted_minor * signB : null;
+          return compareNumber(ca, cb, dir);
+        }
+      }
+    };
+
+    const groups: { parent: CashflowItem; children: CashflowItem[]; isOrphanChild?: boolean }[] = [];
     const seen = new Set<string>();
     for (const p of parents) {
-      list.push({ item: p, isChild: false });
-      seen.add(p.id);
-      for (const ch of byParent.get(p.id) || []) {
-        list.push({ item: ch, isChild: true });
-        seen.add(ch.id);
+      const ch = [...(byParent.get(p.id) || [])];
+      if (sort && ch.length > 1) {
+        ch.sort(compareCF);
       }
+      groups.push({ parent: p, children: ch });
+      seen.add(p.id);
+      for (const c of ch) seen.add(c.id);
     }
     for (const c of cashflows) {
       if (!seen.has(c.id)) {
-        list.push({ item: c, isChild: Boolean(c.parent_item_id) });
+        groups.push({ parent: c, children: [], isOrphanChild: Boolean(c.parent_item_id) });
+      }
+    }
+    if (sort && groups.length > 1) {
+      groups.sort((ga, gb) => compareCF(ga.parent, gb.parent));
+    }
+
+    const list: { item: CashflowItem; isChild: boolean }[] = [];
+    for (const g of groups) {
+      list.push({ item: g.parent, isChild: Boolean(g.isOrphanChild) });
+      for (const ch of g.children) {
+        list.push({ item: ch, isChild: true });
       }
     }
     return list;
-  }, [cashflows]);
+  }, [cashflows, sort]);
 
   const currencyChoices = useMemo(
     () => buildCurrencyOptions(reportCurr, cfCurr, ...cashflows.map((c) => c.currency)),
@@ -372,11 +430,17 @@ export const CashflowSection: React.FC<CashflowSectionProps> = ({
             <table className="ledger-table">
               <thead>
                 <tr>
-                  <th>项目</th>
-                  <th>类型与口径</th>
-                  <th>覆盖月数</th>
-                  <th className="num">原币金额</th>
-                  <th className="num">折算 ({reportCurr})</th>
+                  <SortableTh label="项目" sortKey="name" sort={sort} onSort={handleSort} />
+                  <SortableTh label="类型与口径" sortKey="category" sort={sort} onSort={handleSort} />
+                  <SortableTh label="覆盖月数" sortKey="months" sort={sort} onSort={handleSort} />
+                  <SortableTh label="原币金额" sortKey="orig" sort={sort} onSort={handleSort} align="right" />
+                  <SortableTh
+                    label={`折算 (${reportCurr})`}
+                    sortKey="conv"
+                    sort={sort}
+                    onSort={handleSort}
+                    align="right"
+                  />
                   {!isViewingOldVersion && <th style={{ width: 156 }} />}
                 </tr>
               </thead>

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { PlanCalculation, PlanScenario } from '../types';
 import {
@@ -8,8 +8,12 @@ import {
   makeIdempotencyKey,
   minorToInputString,
 } from '../utils/format';
+import { compareNumber, compareText, nextSortState, type SortState } from '../utils/sort';
 
 import { PlanScenarioBarChart } from './Charts';
+import { SortableTh } from './SortableTh';
+
+type PlanSortKey = 'name' | 'invest' | 'repay' | 'ending' | 'notes';
 
 interface PlanPageProps {
   baseYear: number;
@@ -46,6 +50,8 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
   >({});
   const [selectedId, setSelectedId] = useState<string>('');
   const [decisionReason, setDecisionReason] = useState('');
+  const [scenarioSort, setScenarioSort] = useState<SortState<PlanSortKey> | null>(null);
+  const [scenarioOrderIds, setScenarioOrderIds] = useState<string[] | null>(null);
 
   const hydrateFromCalc = (data: PlanCalculation) => {
     const p = data.plan;
@@ -83,6 +89,8 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
     setScenarioDrafts(nextDrafts);
     setSelectedId(p.selected_scenario_id || scList[0]?.id || '');
     setDecisionReason(p.decision_reason || '');
+    setScenarioSort(null);
+    setScenarioOrderIds(null);
     setIsDirty(false);
     isDirtyRef.current = false;
   };
@@ -130,6 +138,24 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [isDirty]);
+
+  const displayedScenarios = useMemo(() => {
+    if (!scenarioOrderIds) return scenarios;
+    const byId = new Map(scenarios.map((s) => [s.id, s]));
+    const ordered: PlanScenario[] = [];
+    const seen = new Set<string>();
+    for (const id of scenarioOrderIds) {
+      const sc = byId.get(id);
+      if (sc) {
+        ordered.push(sc);
+        seen.add(id);
+      }
+    }
+    for (const sc of scenarios) {
+      if (!seen.has(sc.id)) ordered.push(sc);
+    }
+    return ordered;
+  }, [scenarios, scenarioOrderIds]);
 
   if (loading || !calc) {
     return <div className="muted">正在载入 {baseYear + 1} 年计划……</div>;
@@ -281,9 +307,30 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
     if (scenarios.length <= 1) return;
     markDirty();
     setScenarios((prev) => prev.filter((s) => s.id !== id));
+    setScenarioOrderIds((prev) => (prev ? prev.filter((x) => x !== id) : null));
     if (selectedId === id) {
       setSelectedId('');
     }
+  };
+
+  const handleSortScenarios = (key: PlanSortKey) => {
+    const next = nextSortState(scenarioSort, key);
+    const sorted = [...scenarios].sort((a, b) => {
+      switch (next.key) {
+        case 'name':
+          return compareText(a.name, b.name, next.dir);
+        case 'invest':
+          return compareNumber(a.new_investment_minor, b.new_investment_minor, next.dir);
+        case 'repay':
+          return compareNumber(a.extra_debt_repay_minor, b.extra_debt_repay_minor, next.dir);
+        case 'ending':
+          return compareNumber(computeEnding(a, true), computeEnding(b, true), next.dir);
+        case 'notes':
+          return compareText(a.notes, b.notes, next.dir);
+      }
+    });
+    setScenarioSort(next);
+    setScenarioOrderIds(sorted.map((s) => s.id));
   };
 
   return (
@@ -701,22 +748,48 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
             <thead>
               <tr>
                 <th style={{ width: 42 }}>选用</th>
-                <th>方案名称</th>
-                <th className="num" style={{ width: 150 }}>
-                  新增投资 ({curr})
-                </th>
-                <th className="num" style={{ width: 150 }}>
-                  额外还本 ({curr})
-                </th>
-                <th className="num" style={{ width: 170 }}>
-                  预计期末现金 ({curr})
-                </th>
-                <th style={{ minWidth: 220 }}>备注 / 说明</th>
+                <SortableTh
+                  label="方案名称"
+                  sortKey="name"
+                  sort={scenarioSort}
+                  onSort={handleSortScenarios}
+                />
+                <SortableTh
+                  label={`新增投资 (${curr})`}
+                  sortKey="invest"
+                  sort={scenarioSort}
+                  onSort={handleSortScenarios}
+                  align="right"
+                  style={{ width: 150 }}
+                />
+                <SortableTh
+                  label={`额外还本 (${curr})`}
+                  sortKey="repay"
+                  sort={scenarioSort}
+                  onSort={handleSortScenarios}
+                  align="right"
+                  style={{ width: 150 }}
+                />
+                <SortableTh
+                  label={`预计期末现金 (${curr})`}
+                  sortKey="ending"
+                  sort={scenarioSort}
+                  onSort={handleSortScenarios}
+                  align="right"
+                  style={{ width: 170 }}
+                />
+                <SortableTh
+                  label="备注 / 说明"
+                  sortKey="notes"
+                  sort={scenarioSort}
+                  onSort={handleSortScenarios}
+                  style={{ minWidth: 220 }}
+                />
                 <th style={{ width: 52 }} />
               </tr>
             </thead>
             <tbody>
-              {scenarios.map((sc) => {
+              {displayedScenarios.map((sc) => {
                 const isSelected = selectedId === sc.id;
                 const ending = computeEnding(sc, true);
                 const baselineEnding = computeEnding(sc, false);

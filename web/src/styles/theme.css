@@ -997,6 +997,68 @@ table.ledger-table th.num {
   text-align: right;
 }
 
+table.ledger-table th.th-sortable {
+  padding: 0;
+}
+
+.th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.th-sort-btn.is-right {
+  justify-content: flex-end;
+}
+
+.th-sort-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.th-sort-btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
+}
+
+table.ledger-table th.th-sortable.is-sorted .th-sort-btn {
+  color: var(--ink-primary);
+}
+
+.th-sort-icons {
+  display: inline-flex;
+  flex-direction: column;
+  line-height: 1;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.th-sort-arrow {
+  font-size: 7.5px;
+  opacity: 0.28;
+  transition: opacity 0.12s ease, color 0.12s ease;
+}
+
+.th-sort-btn:hover .th-sort-arrow {
+  opacity: 0.55;
+}
+
+.th-sort-arrow.active {
+  opacity: 1;
+  color: var(--accent-primary);
+}
+
 table.ledger-table td {
   padding: 11px 14px;
   border-bottom: 1px solid var(--line-hairline);
