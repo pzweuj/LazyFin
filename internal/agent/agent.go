@@ -450,10 +450,12 @@ func extractHost(rawURL string) string {
 
 // CompactSummaryRef passes current year financial totals so Pro/Con/Decision can give grounded analysis.
 type CompactSummaryRef struct {
-	TotalAssets      string   `json:"total_assets"`
-	TotalLiabilities string   `json:"total_liabilities"`
-	NetWorth         string   `json:"net_worth"`
-	ConfirmedCash    string   `json:"confirmed_cash"`
+	TotalAssets         string   `json:"total_assets"`
+	TotalLiabilities    string   `json:"total_liabilities"`
+	LongTermLiabilities string   `json:"long_term_liabilities,omitempty"`
+	NetWorth            string   `json:"net_worth"`
+	LiquidNetWorth      string   `json:"liquid_net_worth,omitempty"`
+	ConfirmedCash       string   `json:"confirmed_cash"`
 	TotalIncome      string   `json:"total_income,omitempty"`
 	TotalExpense     string   `json:"total_expense,omitempty"`
 	DerivedSavings   string   `json:"derived_savings,omitempty"`
@@ -490,6 +492,7 @@ type CompactBalanceRef struct {
 	CarriedFromYear *int   `json:"carried_from_year,omitempty"`
 	Confirmed       bool   `json:"confirmed"`
 	IncludeInTotal  bool   `json:"include_in_total"`
+	Note            string `json:"note,omitempty"`
 }
 
 // CompactCashflowRef is the minimal existing cashflow context sent to prevent duplicates and link sub-items.
@@ -1970,10 +1973,114 @@ func ValidateAndBuildProposal(rawJSON string, ec ExtractContext) (DraftProposal,
 }
 
 func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string]bool) (store.CandidateBalanceOp, []string, []string, string, error) {
-	curr := review.NormalizeCurrency(firstNonEmpty(rop.Currency, ec.ReportCurrency))
+	name := strings.TrimSpace(rop.DisplayName)
+	if name == "" {
+		name = strings.TrimSpace(rop.Platform)
+	}
+
+	// Safe account matching (performed first so note-only or metadata-only updates can inherit existing amount/currency):
+	// 1. Validate explicit item_id / account_id against existing context.
+	// 2. Otherwise match ONLY by exact DisplayName (disambiguated by platform) or unique single-account platform match.
+	// NEVER blindly match by (Platform + Category), which would silently overwrite sibling accounts on the same broker/bank!
+	var matchedRef *CompactBalanceRef
+	if rawItemID := strings.TrimSpace(rop.ItemID); rawItemID != "" {
+		for i := range ec.ExistingBalances {
+			if ec.ExistingBalances[i].ItemID == rawItemID {
+				matchedRef = &ec.ExistingBalances[i]
+				break
+			}
+		}
+	}
+	if matchedRef == nil {
+		if rawAccID := strings.TrimSpace(rop.AccountID); rawAccID != "" {
+			for i := range ec.ExistingBalances {
+				if ec.ExistingBalances[i].AccountID == rawAccID && ec.ExistingBalances[i].ParentItemID == "" {
+					matchedRef = &ec.ExistingBalances[i]
+					break
+				}
+			}
+		}
+	}
+	if matchedRef == nil && name != "" {
+		plat := strings.TrimSpace(rop.Platform)
+		var exactMatches []*CompactBalanceRef
+		for i := range ec.ExistingBalances {
+			ref := &ec.ExistingBalances[i]
+			if ref.ParentItemID != "" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(ref.DisplayName), name) {
+				exactMatches = append(exactMatches, ref)
+			}
+		}
+		if len(exactMatches) == 1 {
+			matchedRef = exactMatches[0]
+		} else if len(exactMatches) > 1 && plat != "" {
+			for _, ref := range exactMatches {
+				if strings.EqualFold(strings.TrimSpace(ref.Platform), plat) {
+					matchedRef = ref
+					break
+				}
+			}
+		}
+		// If no top-level account matched, allow unique exact DisplayName match on an existing child sub-item (e.g. updating a child's note)
+		if matchedRef == nil && len(rop.Children) == 0 {
+			var childExact []*CompactBalanceRef
+			for i := range ec.ExistingBalances {
+				ref := &ec.ExistingBalances[i]
+				if ref.ParentItemID == "" {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(ref.DisplayName), name) {
+					childExact = append(childExact, ref)
+				}
+			}
+			if len(childExact) == 1 {
+				matchedRef = childExact[0]
+			}
+		}
+		// If user only spoke the platform name (e.g. "招行 25万") and there is uniquely ONE top-level account on that platform
+		if matchedRef == nil && plat != "" && strings.EqualFold(name, plat) {
+			var platMatches []*CompactBalanceRef
+			for i := range ec.ExistingBalances {
+				ref := &ec.ExistingBalances[i]
+				if ref.ParentItemID == "" && strings.EqualFold(strings.TrimSpace(ref.Platform), plat) {
+					platMatches = append(platMatches, ref)
+				}
+			}
+			if len(platMatches) == 1 {
+				matchedRef = platMatches[0]
+			}
+		}
+	}
+
+	if name == "" && matchedRef != nil {
+		name = matchedRef.DisplayName
+	}
+	if name == "" {
+		return store.CandidateBalanceOp{}, nil, nil, "", fmt.Errorf("缺少账户名称")
+	}
+
+	matchedAccID := ""
+	matchedItemID := ""
+	if matchedRef != nil {
+		matchedAccID = matchedRef.AccountID
+		matchedItemID = matchedRef.ItemID
+	}
+
+	currFallback := ec.ReportCurrency
+	if matchedRef != nil && strings.TrimSpace(matchedRef.Currency) != "" {
+		currFallback = matchedRef.Currency
+	}
+	curr := review.NormalizeCurrency(firstNonEmpty(rop.Currency, currFallback))
+
 	amtStr, err := rawNumToString(rop.Amount)
 	if err != nil {
-		return store.CandidateBalanceOp{}, nil, nil, "", err
+		if matchedRef != nil && strings.TrimSpace(matchedRef.Amount) != "" {
+			amtStr = matchedRef.Amount
+		} else {
+			return store.CandidateBalanceOp{}, nil, nil, "", err
+		}
 	}
 	minor, err := review.ParseDecimalToMinor(amtStr, curr)
 	if err != nil {
@@ -1983,19 +2090,22 @@ func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string
 		return store.CandidateBalanceOp{}, nil, nil, "", fmt.Errorf("余额金额不能为负数（负债请直接填正数本金）")
 	}
 
-	name := strings.TrimSpace(rop.DisplayName)
-	if name == "" {
-		name = strings.TrimSpace(rop.Platform)
+	cat := strings.TrimSpace(rop.Category)
+	if cat == "mortgage" {
+		cat = review.CatLongTermDebt
 	}
-	if name == "" {
-		return store.CandidateBalanceOp{}, nil, nil, "", fmt.Errorf("缺少账户名称")
+	if cat == "" && matchedRef != nil {
+		cat = matchedRef.Category
 	}
-
-	itemType := rop.ItemType
-	if itemType != review.ItemTypeLiability {
+	itemType := strings.TrimSpace(rop.ItemType)
+	if itemType == "" && matchedRef != nil {
+		itemType = matchedRef.ItemType
+	}
+	if review.IsLiabilityCategory(cat) {
+		itemType = review.ItemTypeLiability
+	} else if itemType != review.ItemTypeLiability {
 		itemType = review.ItemTypeAsset
 	}
-	cat := strings.TrimSpace(rop.Category)
 	if cat == "" {
 		if itemType == review.ItemTypeLiability {
 			cat = review.CatDebt
@@ -2003,88 +2113,44 @@ func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string
 			cat = review.CatOtherAsset
 		}
 	}
-	if itemType == review.ItemTypeLiability {
+	if itemType == review.ItemTypeLiability && !review.IsLiabilityCategory(cat) {
 		cat = review.CatDebt
 	}
-	valDate := firstNonEmpty(rop.ValuationDate, ec.Today)
+	platform := strings.TrimSpace(rop.Platform)
+	if platform == "" && matchedRef != nil {
+		platform = matchedRef.Platform
+	}
+	market := strings.TrimSpace(rop.Market)
+	if market == "" && matchedRef != nil {
+		market = matchedRef.Market
+	}
+	valDateFallback := ec.Today
+	rawAmtTrimmed := strings.TrimSpace(string(rop.Amount))
+	if matchedRef != nil && (rawAmtTrimmed == "" || rawAmtTrimmed == "null") && matchedRef.ValuationDate != "" {
+		valDateFallback = matchedRef.ValuationDate
+	}
+	valDate := firstNonEmpty(rop.ValuationDate, valDateFallback)
 
-	// Safe account matching:
-	// 1. Validate explicit item_id / account_id against existing context.
-	// 2. Otherwise match ONLY by exact DisplayName (disambiguated by platform) or unique single-account platform match.
-	// NEVER blindly match by (Platform + Category), which would silently overwrite sibling accounts on the same broker/bank!
-	matchedAccID := ""
-	matchedItemID := ""
-	if rawItemID := strings.TrimSpace(rop.ItemID); rawItemID != "" {
-		for _, ref := range ec.ExistingBalances {
-			if ref.ItemID == rawItemID {
-				matchedItemID = ref.ItemID
-				matchedAccID = ref.AccountID
-				break
-			}
-		}
-	}
-	if matchedItemID == "" {
-		if rawAccID := strings.TrimSpace(rop.AccountID); rawAccID != "" {
-			for _, ref := range ec.ExistingBalances {
-				if ref.AccountID == rawAccID && ref.ParentItemID == "" {
-					matchedItemID = ref.ItemID
-					matchedAccID = ref.AccountID
-					break
-				}
-			}
-		}
-	}
-	if matchedAccID == "" && matchedItemID == "" {
-		plat := strings.TrimSpace(rop.Platform)
-		var exactMatches []CompactBalanceRef
-		for _, ref := range ec.ExistingBalances {
-			if ref.ParentItemID != "" {
-				continue
-			}
-			if strings.EqualFold(strings.TrimSpace(ref.DisplayName), name) {
-				exactMatches = append(exactMatches, ref)
-			}
-		}
-		if len(exactMatches) == 1 {
-			matchedAccID = exactMatches[0].AccountID
-			matchedItemID = exactMatches[0].ItemID
-		} else if len(exactMatches) > 1 && plat != "" {
-			for _, ref := range exactMatches {
-				if strings.EqualFold(strings.TrimSpace(ref.Platform), plat) {
-					matchedAccID = ref.AccountID
-					matchedItemID = ref.ItemID
-					break
-				}
-			}
-		}
-		// If user only spoke the platform name (e.g. "招行 25万") and there is uniquely ONE top-level account on that platform
-		if matchedAccID == "" && plat != "" && strings.EqualFold(name, plat) {
-			var platMatches []CompactBalanceRef
-			for _, ref := range ec.ExistingBalances {
-				if ref.ParentItemID == "" && strings.EqualFold(strings.TrimSpace(ref.Platform), plat) {
-					platMatches = append(platMatches, ref)
-				}
-			}
-			if len(platMatches) == 1 {
-				matchedAccID = platMatches[0].AccountID
-				matchedItemID = platMatches[0].ItemID
-			}
-		}
+	// Preserve existing note if AI omitted note while updating amount; apply new note if provided
+	note := strings.TrimSpace(rop.Note)
+	if note == "" && matchedRef != nil {
+		note = matchedRef.Note
 	}
 
 	cand := store.CandidateBalanceOp{
 		AccountID:     matchedAccID,
 		ItemID:        matchedItemID,
 		DisplayName:   name,
-		Platform:      strings.TrimSpace(rop.Platform),
+		Platform:      platform,
 		ItemType:      itemType,
 		Category:      cat,
-		Market:        strings.TrimSpace(rop.Market),
+		Market:        market,
 		AmountMinor:   minor,
 		Currency:      curr,
 		ValuationDate: valDate,
 		IsEstimated:   rop.IsEstimated,
 		SourceQuote:   rop.SourceQuote,
+		Note:          note,
 	}
 
 	missingSet := make(map[string]bool)
@@ -2099,28 +2165,69 @@ func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string
 
 	var childWarnings []string
 	for _, rch := range rop.Children {
-		chCurr := review.NormalizeCurrency(firstNonEmpty(rch.Currency, curr))
+		chName := firstNonEmpty(rch.DisplayName, review.CategoryLabel(rch.Category))
+		var matchedChild *CompactBalanceRef
+		if matchedItemID != "" && chName != "" {
+			for i := range ec.ExistingBalances {
+				ref := &ec.ExistingBalances[i]
+				if ref.ParentItemID == matchedItemID && strings.EqualFold(strings.TrimSpace(ref.DisplayName), chName) {
+					matchedChild = ref
+					break
+				}
+			}
+		}
+		chCurrFallback := curr
+		if matchedChild != nil && matchedChild.Currency != "" {
+			chCurrFallback = matchedChild.Currency
+		}
+		chCurr := review.NormalizeCurrency(firstNonEmpty(rch.Currency, chCurrFallback))
 		chAmtStr, err := rawNumToString(rch.Amount)
 		if err != nil {
-			childWarnings = append(childWarnings, fmt.Sprintf("「%s」下子项「%s」金额缺失，已跳过。", name, rch.DisplayName))
-			continue
+			if matchedChild != nil && matchedChild.Amount != "" {
+				chAmtStr = matchedChild.Amount
+			} else {
+				childWarnings = append(childWarnings, fmt.Sprintf("「%s」下子项「%s」金额缺失，已跳过。", name, rch.DisplayName))
+				continue
+			}
 		}
 		chMinor, err := review.ParseDecimalToMinor(chAmtStr, chCurr)
 		if err != nil || chMinor < 0 {
 			childWarnings = append(childWarnings, fmt.Sprintf("「%s」下子项「%s」金额无效，已跳过。", name, rch.DisplayName))
 			continue
 		}
-		chName := firstNonEmpty(rch.DisplayName, review.CategoryLabel(rch.Category))
 		chType := firstNonEmpty(rch.ItemType, itemType)
 		if chType != itemType {
 			chType = itemType
 		}
-		chCat := firstNonEmpty(rch.Category, review.CatOtherAsset)
-		if chType == review.ItemTypeLiability {
+		chCat := strings.TrimSpace(rch.Category)
+		if chCat == "mortgage" {
+			chCat = review.CatLongTermDebt
+		}
+		if chCat == "" {
+			if chType == review.ItemTypeLiability {
+				if review.IsLiabilityCategory(cat) {
+					chCat = cat
+				} else {
+					chCat = review.CatDebt
+				}
+			} else {
+				chCat = review.CatOtherAsset
+			}
+		}
+		if chType == review.ItemTypeLiability && !review.IsLiabilityCategory(chCat) {
 			chCat = review.CatDebt
+		}
+		chNote := strings.TrimSpace(rch.Note)
+		if chNote == "" && matchedChild != nil {
+			chNote = matchedChild.Note
+		}
+		chItemID := ""
+		if matchedChild != nil {
+			chItemID = matchedChild.ItemID
 		}
 		recordMissingFX(chCurr)
 		cand.Children = append(cand.Children, store.CandidateBalanceOp{
+			ItemID:        chItemID,
 			DisplayName:   chName,
 			Platform:      firstNonEmpty(rch.Platform, cand.Platform),
 			ItemType:      chType,
@@ -2131,6 +2238,7 @@ func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string
 			ValuationDate: firstNonEmpty(rch.ValuationDate, valDate),
 			IsEstimated:   rch.IsEstimated || rop.IsEstimated,
 			SourceQuote:   firstNonEmpty(rch.SourceQuote, rop.SourceQuote),
+			Note:          chNote,
 		})
 	}
 
@@ -2141,6 +2249,13 @@ func buildCandidateBalance(rop rawModelOp, ec ExtractContext, knownFX map[string
 	summary := fmt.Sprintf("%s：%s %s%s", cand.DisplayName, review.FormatMinorPlain(cand.AmountMinor, cand.Currency), cand.Currency, estTag)
 	if len(cand.Children) > 0 {
 		summary += fmt.Sprintf("（含 %d 项拆分，不重复加总）", len(cand.Children))
+	}
+	if cand.Note != "" && (matchedRef == nil || cand.Note != matchedRef.Note) {
+		notePreview := cand.Note
+		if runes := []rune(notePreview); len(runes) > 28 {
+			notePreview = string(runes[:28]) + "…"
+		}
+		summary += " · 备注：" + notePreview
 	}
 	return cand, missingCurrs, childWarnings, summary, nil
 }

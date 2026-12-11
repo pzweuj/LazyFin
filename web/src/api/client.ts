@@ -244,12 +244,19 @@ export const api = {
       include_in_total?: boolean;
       source_type?: string;
       source_quote?: string;
+      note?: string;
       confirmed?: boolean;
     }
   ) =>
     request<YearDetailResponse>(`/api/years/${year}/balances`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  updateBalanceNote: (year: number, id: string, note: string) =>
+    request<YearDetailResponse>(`/api/years/${year}/balances/${encodeURIComponent(id)}/note`, {
+      method: 'PUT',
+      body: JSON.stringify({ note }),
     }),
 
   deleteBalance: (year: number, id: string) =>

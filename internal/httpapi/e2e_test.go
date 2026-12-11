@@ -699,4 +699,56 @@ func TestFastModeStreamAndCopyPriorCashflowsEndpoint(t *testing.T) {
 	if !strings.Contains(streamRec.Body.String(), "event: done") {
 		t.Fatalf("expected done SSE event in fast mode stream: %s", streamRec.Body.String())
 	}
+
+	// 3. Inline balance note endpoint + verify note is forwarded into Agent ExtractContext
+	var seenPromptWithNote bool
+	noteLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), "应急备用金活期") {
+			seenPromptWithNote = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"assistant_reply\":\"已读取到你的备注。\",\"operations\":[],\"questions\":[]}"}}]}`))
+	}))
+	defer noteLLM.Close()
+
+	noteSrv := httpapi.NewServer(httpapi.Options{
+		Store: st,
+		Agent: agent.NewClient(agent.TeamConfig{
+			Decision: agent.AgentConfig{Role: store.AgentRoleDecision, APIType: store.APITypeChat, Endpoint: noteLLM.URL + "/v1", Model: "dec"},
+		}),
+		CSRFCheck:    true,
+		AuthDisabled: true,
+	})
+	balRec := doReq(t, noteSrv, "POST", "/api/years/2026/balances", map[string]any{
+		"display_name": "招行活期", "platform": "招行", "item_type": "asset", "category": "cash",
+		"amount": "150000", "currency": "CNY", "valuation_date": "2026-12-11", "note": "初始备注",
+	}, true)
+	if balRec.Code != http.StatusOK {
+		t.Fatalf("add balance failed: %d %s", balRec.Code, balRec.Body.String())
+	}
+	var balDet store.YearDetailResponse
+	_ = json.Unmarshal(balRec.Body.Bytes(), &balDet)
+	if len(balDet.Balances) == 0 || balDet.Balances[0].Note != "初始备注" {
+		t.Fatalf("expected initial note saved, got %+v", balDet.Balances)
+	}
+
+	noteUpd := doReq(t, noteSrv, "PUT", "/api/years/2026/balances/"+balDet.Balances[0].ID+"/note", map[string]any{
+		"note": "应急备用金活期",
+	}, true)
+	if noteUpd.Code != http.StatusOK {
+		t.Fatalf("update balance note failed: %d %s", noteUpd.Code, noteUpd.Body.String())
+	}
+	var afterNote store.YearDetailResponse
+	_ = json.Unmarshal(noteUpd.Body.Bytes(), &afterNote)
+	if afterNote.Balances[0].Note != "应急备用金活期" {
+		t.Fatalf("expected updated note, got %q", afterNote.Balances[0].Note)
+	}
+
+	chatRec := doReq(t, noteSrv, "POST", "/api/years/2026/chat/stream", map[string]any{
+		"message": "看一下我的现金配置", "mode": "fast",
+	}, true)
+	if chatRec.Code != http.StatusOK || !seenPromptWithNote {
+		t.Fatalf("expected Agent request context to receive balance note (code=%d seen=%v)", chatRec.Code, seenPromptWithNote)
+	}
 }

@@ -61,6 +61,7 @@ type CandidateBalanceOp struct {
 	ValuationDate string               `json:"valuation_date"`
 	IsEstimated   bool                 `json:"is_estimated"`
 	SourceQuote   string               `json:"source_quote"`
+	Note          string               `json:"note,omitempty"`
 	Children      []CandidateBalanceOp `json:"children,omitempty"`
 }
 
@@ -458,9 +459,19 @@ func applyCandidateBalanceTx(ctx context.Context, tx *sql.Tx, versionID string, 
 	hasChildren := len(cb.Children) > 0
 	incParent := !hasChildren
 
+	var existingParentPtr *string
+	if cb.ItemID != "" && !hasChildren {
+		var pID sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT parent_item_id FROM balance_items WHERE id = ? AND version_id = ?`, cb.ItemID, versionID).Scan(&pID); err == nil && pID.Valid && strings.TrimSpace(pID.String) != "" {
+			ps := strings.TrimSpace(pID.String)
+			existingParentPtr = &ps
+		}
+	}
+
 	parentIn := BalanceUpsertInput{
 		ID:             cb.ItemID,
 		AccountID:      cb.AccountID,
+		ParentItemID:   existingParentPtr,
 		DisplayName:    cb.DisplayName,
 		Platform:       cb.Platform,
 		ItemType:       cb.ItemType,
@@ -473,6 +484,7 @@ func applyCandidateBalanceTx(ctx context.Context, tx *sql.Tx, versionID string, 
 		IncludeInTotal: &incParent,
 		SourceType:     review.SourceAgent,
 		SourceQuote:    quote,
+		Note:           cb.Note,
 		Confirmed:      true,
 	}
 	parentID, err := upsertBalanceItemTx(ctx, tx, versionID, parentIn, now, today)
@@ -524,6 +536,7 @@ func applyCandidateBalanceTx(ctx context.Context, tx *sql.Tx, versionID string, 
 				IncludeInTotal: &inc,
 				SourceType:     review.SourceAgent,
 				SourceQuote:    chQuote,
+				Note:           ch.Note,
 				Confirmed:      true,
 			}
 			if _, err := upsertBalanceItemTx(ctx, tx, versionID, childIn, now, today); err != nil {

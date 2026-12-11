@@ -25,12 +25,18 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
   const isDirtyRef = useRef(false);
   const prevBaseYearRef = useRef<number>(baseYear);
 
-  // Local editable assumption strings for smooth typing & immediate recalculation
+  // Input cadence toggle: monthly (default, matches monthly living & mortgage budgeting) vs annual
+  const [inputMode, setInputMode] = useState<'monthly' | 'annual'>('monthly');
+
+  // Local editable assumption strings (canonical annual + synced monthly for recurring cashflow items)
   const [openingCash, setOpeningCash] = useState('');
   const [openingOverridden, setOpeningOverridden] = useState(false);
   const [expectedIncome, setExpectedIncome] = useState('');
   const [livingExpense, setLivingExpense] = useState('');
   const [regularDebt, setRegularDebt] = useState('0');
+  const [monthlyIncome, setMonthlyIncome] = useState('');
+  const [monthlyLiving, setMonthlyLiving] = useState('');
+  const [monthlyDebt, setMonthlyDebt] = useState('0');
   const [oneOffExpense, setOneOffExpense] = useState('0');
   const [stressDrop, setStressDrop] = useState('0');
   const [scenarios, setScenarios] = useState<PlanScenario[]>([]);
@@ -50,6 +56,19 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
     setExpectedIncome(minorToInputString(p.expected_income_minor, c));
     setLivingExpense(minorToInputString(p.living_and_insurance_minor, c));
     setRegularDebt(minorToInputString(p.regular_debt_service_minor, c) || '0');
+    setMonthlyIncome(
+      p.expected_income_minor !== undefined
+        ? minorToInputString(Math.round(p.expected_income_minor / 12), c)
+        : ''
+    );
+    setMonthlyLiving(
+      p.living_and_insurance_minor !== undefined
+        ? minorToInputString(Math.round(p.living_and_insurance_minor / 12), c)
+        : ''
+    );
+    setMonthlyDebt(
+      minorToInputString(Math.round((p.regular_debt_service_minor || 0) / 12), c) || '0'
+    );
     setOneOffExpense(minorToInputString(p.one_off_expense_minor, c) || '0');
     setStressDrop(minorToInputString(p.income_stress_drop_minor, c) || '0');
     const scList = p.scenarios || [];
@@ -137,6 +156,25 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
     ? openMinor + effectiveIncome! - livMinor! - debtMinor - oneOffMinor
     : null;
   const stressExceedsIncome = ready && incMinor !== null && stressMinor > incMinor;
+
+  // Monthly cashflow breakdown (core lens for next-year planning with mortgage & living expenses)
+  const monthlyEffIncMinor = effectiveIncome !== null ? Math.round(effectiveIncome / 12) : null;
+  const monthlyLivMinor = livMinor !== null ? Math.round(livMinor / 12) : null;
+  const monthlyDebtMinor = Math.round(debtMinor / 12);
+  const monthlyCoreOutflowMinor =
+    monthlyLivMinor !== null ? monthlyLivMinor + monthlyDebtMinor : null;
+  const monthlySurplusMinor =
+    monthlyEffIncMinor !== null && monthlyCoreOutflowMinor !== null
+      ? monthlyEffIncMinor - monthlyCoreOutflowMinor
+      : null;
+  const debtServiceRatioPct =
+    effectiveIncome !== null && effectiveIncome > 0
+      ? (debtMinor / effectiveIncome) * 100
+      : null;
+  const openingRunwayMonths =
+    annualCoreOutflow !== null && annualCoreOutflow > 0
+      ? Math.max(0, (openMinor / annualCoreOutflow) * 12)
+      : null;
 
   const computeEnding = (sc: PlanScenario, includeStress = true) => {
     if (!ready || preAllocCash === null) return null;
@@ -302,7 +340,27 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
       {/* Assumptions Section */}
       <section className="section-card">
         <div className="section-head">
-          <h2 className="section-title">预算假设（单位：{curr}）</h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h2 className="section-title">预算假设（单位：{curr}）</h2>
+            <div className="pill-group" role="group" aria-label="录入周期">
+              <button
+                type="button"
+                className={`pill-btn ${inputMode === 'monthly' ? 'active' : ''}`}
+                style={{ padding: '2px 10px', fontSize: 12 }}
+                onClick={() => setInputMode('monthly')}
+              >
+                按月估算
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${inputMode === 'annual' ? 'active' : ''}`}
+                style={{ padding: '2px 10px', fontSize: 12 }}
+                onClick={() => setInputMode('annual')}
+              >
+                按年估算
+              </button>
+            </div>
+          </div>
           <span className="section-meta">
             {baseYear} 年已确认现金：{formatMoney(calc.base_confirmed_cash_minor, curr)} {curr}
             {openingOverridden && (
@@ -331,49 +389,110 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
               }}
               placeholder="0"
             />
+            <span className="field-hint">当前手头可随时动用的现金余额</span>
           </div>
 
           <div className="field">
-            <label>预计到手收入 ({curr}) *</label>
+            <label>
+              {inputMode === 'monthly'
+                ? `预计月均到手收入 (${curr}/月) *`
+                : `预计全年到手收入 (${curr}/年) *`}
+            </label>
             <input
               className="input input-num"
-              value={expectedIncome}
+              value={inputMode === 'monthly' ? monthlyIncome : expectedIncome}
               onChange={(e) => {
-                setExpectedIncome(e.target.value);
+                const raw = e.target.value;
+                if (inputMode === 'monthly') {
+                  setMonthlyIncome(raw);
+                  const m = inputStringToMinor(raw, curr);
+                  setExpectedIncome(m !== null ? minorToInputString(m * 12, curr) : '');
+                } else {
+                  setExpectedIncome(raw);
+                  const a = inputStringToMinor(raw, curr);
+                  setMonthlyIncome(a !== null ? minorToInputString(Math.round(a / 12), curr) : '');
+                }
                 markDirty();
               }}
-              placeholder="请输入全年估算，如 300000"
+              placeholder={inputMode === 'monthly' ? '如 25000' : '如 300000'}
             />
+            <span className="field-hint">
+              {incMinor !== null
+                ? inputMode === 'monthly'
+                  ? `折合全年 ${formatMoney(incMinor, curr)} ${curr}`
+                  : `≈ 月均 ${formatMoney(Math.round(incMinor / 12), curr)} ${curr}/月`
+                : '含工资、奖金摊平或稳定副业收入'}
+            </span>
           </div>
 
           <div className="field">
-            <label>生活费及保费等现金支出 ({curr}) *</label>
+            <label>
+              {inputMode === 'monthly'
+                ? `每月生活与保费支出 (${curr}/月) *`
+                : `全年生活与保费支出 (${curr}/年) *`}
+            </label>
             <input
               className="input input-num"
-              value={livingExpense}
+              value={inputMode === 'monthly' ? monthlyLiving : livingExpense}
               onChange={(e) => {
-                setLivingExpense(e.target.value);
+                const raw = e.target.value;
+                if (inputMode === 'monthly') {
+                  setMonthlyLiving(raw);
+                  const m = inputStringToMinor(raw, curr);
+                  setLivingExpense(m !== null ? minorToInputString(m * 12, curr) : '');
+                } else {
+                  setLivingExpense(raw);
+                  const a = inputStringToMinor(raw, curr);
+                  setMonthlyLiving(a !== null ? minorToInputString(Math.round(a / 12), curr) : '');
+                }
                 markDirty();
               }}
-              placeholder="请输入全年估算，如 150000"
+              placeholder={inputMode === 'monthly' ? '如 8000' : '如 96000'}
             />
+            <span className="field-hint">
+              {livMinor !== null
+                ? inputMode === 'monthly'
+                  ? `折合全年 ${formatMoney(livMinor, curr)} ${curr}`
+                  : `≈ 月均 ${formatMoney(Math.round(livMinor / 12), curr)} ${curr}/月`
+                : '日常衣食住行、固定保费等不含房贷的刚性开支'}
+            </span>
           </div>
 
           <div className="field">
-            <label>常规还贷（含本息）({curr})</label>
+            <label>
+              {inputMode === 'monthly'
+                ? `每月房贷 / 常规月供 (${curr}/月)`
+                : `全年常规还贷（含本息）(${curr}/年)`}
+            </label>
             <input
               className="input input-num"
-              value={regularDebt}
+              value={inputMode === 'monthly' ? monthlyDebt : regularDebt}
               onChange={(e) => {
-                setRegularDebt(e.target.value);
+                const raw = e.target.value;
+                if (inputMode === 'monthly') {
+                  setMonthlyDebt(raw);
+                  const m = inputStringToMinor(raw, curr);
+                  setRegularDebt(m !== null ? minorToInputString(m * 12, curr) : '0');
+                } else {
+                  setRegularDebt(raw);
+                  const a = inputStringToMinor(raw, curr);
+                  setMonthlyDebt(a !== null ? minorToInputString(Math.round(a / 12), curr) : '0');
+                }
                 markDirty();
               }}
               placeholder="0"
             />
+            <span className="field-hint">
+              {debtMinor > 0
+                ? inputMode === 'monthly'
+                  ? `折合全年 ${formatMoney(debtMinor, curr)} ${curr}`
+                  : `≈ 月供 ${formatMoney(Math.round(debtMinor / 12), curr)} ${curr}/月`
+                : '房贷月供、车贷月供等每月固定还款额'}
+            </span>
           </div>
 
           <div className="field">
-            <label>一次性计划支出 ({curr})</label>
+            <label>全年一次性计划支出 ({curr})</label>
             <input
               className="input input-num"
               value={oneOffExpense}
@@ -383,10 +502,11 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
               }}
               placeholder="如旅行、装修、换车"
             />
+            <span className="field-hint">非每月发生的年度大额计划支出</span>
           </div>
 
           <div className="field">
-            <label>压力假设：收入减少 ({curr})</label>
+            <label>压力假设：全年收入减少 ({curr})</label>
             <input
               className="input input-num"
               value={stressDrop}
@@ -396,6 +516,11 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
               }}
               placeholder="0（按同公式重算）"
             />
+            <span className="field-hint">
+              {stressMinor > 0
+                ? `相当于月均少收 ${formatMoney(Math.round(stressMinor / 12), curr)} ${curr}/月`
+                : '模拟年终奖取消或降薪后的现金流韧性'}
+            </span>
           </div>
         </div>
 
@@ -412,7 +537,7 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
           }}
         >
           <div className="muted" style={{ fontSize: 12 }}>
-            预计期末现金 = 期初现金 + (预计收入 − 压力减收) − 生活及保费 − 常规还贷 − 一次性支出 − 新增投资 − 额外还本
+            预计期末现金 = 期初现金 + (全年收入 − 压力减收) − 生活及保费 − 常规还贷 − 一次性支出 − 新增投资 − 额外还本
           </div>
           {ready && preAllocCash !== null && (
             <div style={{ fontSize: 13.5 }}>
@@ -424,6 +549,110 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
           )}
         </div>
       </section>
+
+      {/* Monthly Cashflow Health Strip (directly connects monthly mortgage & living outflow to planning decisions) */}
+      {ready && monthlyCoreOutflowMinor !== null && monthlySurplusMinor !== null && (
+        <section className="monthly-health-grid" aria-label="未来一年月度现金流体检">
+          <div className="monthly-health-card">
+            <div className="muted" style={{ fontSize: 12 }}>
+              每月刚性支出（生活 + 月供）
+            </div>
+            <div className="num-inline" style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
+              {formatMoney(monthlyCoreOutflowMinor, curr)}{' '}
+              <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}>
+                {curr}/月
+              </span>
+            </div>
+            <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+              生活 {formatMoney(monthlyLivMinor, curr)} + 月供 {formatMoney(monthlyDebtMinor, curr)}
+            </div>
+          </div>
+
+          <div className="monthly-health-card">
+            <div className="muted" style={{ fontSize: 12 }}>
+              月均固定结余空间
+            </div>
+            <div
+              className={`num-inline ${monthlySurplusMinor < 0 ? 'neg' : 'pos'}`}
+              style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}
+            >
+              {formatMoney(monthlySurplusMinor, curr, { showSign: true })}{' '}
+              <span className="muted" style={{ fontSize: 12, fontWeight: 400 }}>
+                {curr}/月
+              </span>
+            </div>
+            <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+              {monthlySurplusMinor >= 0
+                ? '可用于每月定投、攒应急金或抵消大额消费'
+                : '月度入不敷出，需动用期初现金垫付'}
+            </div>
+          </div>
+
+          <div className="monthly-health-card">
+            <div className="muted" style={{ fontSize: 12 }}>
+              月供占收入比（偿债压力）
+            </div>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginTop: 4 }}>
+              <span
+                className={`num-inline ${
+                  debtServiceRatioPct !== null && debtServiceRatioPct > 45 ? 'neg' : ''
+                }`}
+                style={{ fontSize: 20, fontWeight: 700 }}
+              >
+                {debtServiceRatioPct !== null ? `${debtServiceRatioPct.toFixed(1)}%` : '—'}
+              </span>
+              {debtServiceRatioPct !== null && (
+                <span
+                  className={`tag ${
+                    debtServiceRatioPct === 0
+                      ? 'tag-neutral'
+                      : debtServiceRatioPct <= 30
+                        ? 'tag-cash'
+                        : debtServiceRatioPct <= 45
+                          ? 'tag-warn'
+                          : 'tag-debt'
+                  }`}
+                  style={{ fontSize: 10.5 }}
+                >
+                  {debtServiceRatioPct === 0
+                    ? '无月供'
+                    : debtServiceRatioPct <= 30
+                      ? '轻松'
+                      : debtServiceRatioPct <= 45
+                        ? '适中'
+                        : '偏高'}
+                </span>
+              )}
+            </div>
+            <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+              {debtMinor > 0
+                ? `月均收入 ${formatMoney(monthlyEffIncMinor, curr)} 中有 ${formatMoney(monthlyDebtMinor, curr)} 用于还贷`
+                : '当前假设无常规月供'}
+            </div>
+          </div>
+
+          <div className="monthly-health-card">
+            <div className="muted" style={{ fontSize: 12 }}>
+              期初现金安全垫
+            </div>
+            <div
+              className={`num-inline ${
+                openingRunwayMonths !== null && openingRunwayMonths >= 6 ? 'pos' : ''
+              }`}
+              style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}
+            >
+              {openingRunwayMonths !== null ? `${openingRunwayMonths.toFixed(1)} 个月` : '—'}
+            </div>
+            <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+              {openingRunwayMonths !== null
+                ? openingRunwayMonths >= 6
+                  ? '即使断收也能稳扛 6 个月以上生活与月供'
+                  : '建议优先补足至 6 个月刚性支出以上'
+                : '补充刚性支出后自动测算'}
+            </div>
+          </div>
+        </section>
+      )}
 
       {!ready && (
         <div className="notice-strip warn" style={{ marginTop: 18 }}>
@@ -542,6 +771,11 @@ export const PlanPage: React.FC<PlanPageProps> = ({ baseYear, refreshKey, onToas
                           updateScenario(sc.id, { new_investment_minor: m });
                         }}
                       />
+                      {sc.new_investment_minor > 0 && (
+                        <div className="muted num-inline" style={{ fontSize: 11, marginTop: 3 }}>
+                          ≈ {formatMoney(Math.round(sc.new_investment_minor / 12), curr)}/月
+                        </div>
+                      )}
                     </td>
                     <td className="num" onClick={(e) => e.stopPropagation()}>
                       <input

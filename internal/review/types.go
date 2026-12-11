@@ -18,6 +18,7 @@ const (
 	CatFund         = "fund"
 	CatOtherAsset   = "other_asset"
 	CatDebt         = "debt"
+	CatLongTermDebt = "long_term_debt"
 	CatUnclassified = "unclassified"
 
 	DirIncome     = "income"
@@ -36,6 +37,11 @@ const (
 	PlanPresetCustom     = "custom"
 )
 
+// IsLiabilityCategory reports whether a balance category belongs to liabilities.
+func IsLiabilityCategory(cat string) bool {
+	return cat == CatDebt || cat == CatLongTermDebt
+}
+
 // CategoryLabel returns the Chinese display label for an asset/liability/cashflow category.
 func CategoryLabel(cat string) string {
 	switch cat {
@@ -48,7 +54,9 @@ func CategoryLabel(cat string) string {
 	case CatOtherAsset:
 		return "其他资产"
 	case CatDebt:
-		return "负债"
+		return "短期/其他负债"
+	case CatLongTermDebt:
+		return "长期房贷/按揭"
 	case CatUnclassified:
 		return "未分类"
 	case "salary":
@@ -179,6 +187,7 @@ type BalanceItem struct {
 	IsUnclassified       bool    `json:"is_unclassified"`
 	SourceType           string  `json:"source_type"`
 	SourceQuote          string  `json:"source_quote"`
+	Note                 string  `json:"note"`
 	FrozenFXRateMicro    *int64  `json:"frozen_fx_rate_micro,omitempty"`
 	FrozenConvertedMinor *int64  `json:"frozen_converted_minor,omitempty"`
 	SortOrder            int     `json:"sort_order"`
@@ -308,7 +317,10 @@ type YearSummary struct {
 	ReportCurrency            string             `json:"report_currency"`
 	TotalAssetsMinor          int64              `json:"total_assets_minor"`
 	TotalLiabilitiesMinor     int64              `json:"total_liabilities_minor"`
+	ShortTermLiabilitiesMinor int64              `json:"short_term_liabilities_minor"`
+	LongTermLiabilitiesMinor  int64              `json:"long_term_liabilities_minor"`
 	NetWorthMinor             int64              `json:"net_worth_minor"`
+	LiquidNetWorthMinor       int64              `json:"liquid_net_worth_minor"`
 	ConfirmedCashMinor        int64              `json:"confirmed_cash_minor"`
 	TotalCashMinor            int64              `json:"total_cash_minor"`
 	HasBalances               bool               `json:"has_balances"`
@@ -340,9 +352,11 @@ type YearOverviewItem struct {
 	VersionNo       int    `json:"version_no"`
 	ArchiveDate     string `json:"archive_date,omitempty"`
 	DailySeq        int    `json:"daily_seq,omitempty"`
-	VersionLabel    string `json:"version_label"`
-	NetWorthMinor   *int64 `json:"net_worth_minor,omitempty"`
-	IsPartial       bool   `json:"is_partial"`
+	VersionLabel             string `json:"version_label"`
+	NetWorthMinor            *int64 `json:"net_worth_minor,omitempty"`
+	LiquidNetWorthMinor      *int64 `json:"liquid_net_worth_minor,omitempty"`
+	LongTermLiabilitiesMinor int64  `json:"long_term_liabilities_minor,omitempty"`
+	IsPartial                bool   `json:"is_partial"`
 	HasBalances     bool   `json:"has_balances"`
 	UpdatedAt       string `json:"updated_at"`
 	ArchivedAt      string `json:"archived_at,omitempty"`
@@ -409,10 +423,17 @@ type PlanCalculation struct {
 	TotalLiabilitiesMinor  int64                 `json:"total_liabilities_minor"`
 	Ready                  bool                  `json:"ready"`
 	MissingFields          []string              `json:"missing_fields,omitempty"`
-	Warnings               []string              `json:"warnings,omitempty"`
-	EffectiveIncomeMinor   *int64                `json:"effective_income_minor,omitempty"`
-	PreAllocationCashMinor *int64                `json:"pre_allocation_cash_minor,omitempty"`
-	Scenarios              []ScenarioCalculation `json:"scenarios"`
+	Warnings                    []string              `json:"warnings,omitempty"`
+	EffectiveIncomeMinor        *int64                `json:"effective_income_minor,omitempty"`
+	PreAllocationCashMinor      *int64                `json:"pre_allocation_cash_minor,omitempty"`
+	MonthlyEffectiveIncomeMinor *int64                `json:"monthly_effective_income_minor,omitempty"`
+	MonthlyLivingMinor          *int64                `json:"monthly_living_minor,omitempty"`
+	MonthlyRegularDebtMinor     int64                 `json:"monthly_regular_debt_minor"`
+	MonthlyCoreOutflowMinor     *int64                `json:"monthly_core_outflow_minor,omitempty"`
+	MonthlySurplusMinor         *int64                `json:"monthly_surplus_minor,omitempty"`
+	DebtServiceRatioPct         *float64              `json:"debt_service_ratio_pct,omitempty"`
+	OpeningCashRunwayMonths     *float64              `json:"opening_cash_runway_months,omitempty"`
+	Scenarios                   []ScenarioCalculation `json:"scenarios"`
 }
 
 // PriorPlanComparison compares a plan made in a previous year for the current year against current actuals.

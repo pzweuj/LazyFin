@@ -624,3 +624,87 @@ func TestCandidateValidationSafetyRedactionAndBalancedJSON(t *testing.T) {
 		t.Fatalf("expected warnings for negative amount and ambiguous delete, got: %s", joinedWarn)
 	}
 }
+
+func TestBalanceNoteExtractionPreservationAndNoteOnlyUpdate(t *testing.T) {
+	ectx := ExtractContext{
+		Year:           2026,
+		VersionID:      "v1",
+		Revision:       1,
+		ReportCurrency: "CNY",
+		Today:          "2026-12-11",
+		ExistingBalances: []CompactBalanceRef{
+			{
+				ItemID: "b-cmb", AccountID: "acc-cmb", DisplayName: "招行储蓄卡", Platform: "招行",
+				ItemType: "asset", Category: "cash", Amount: "200000.00", Currency: "CNY",
+				ValuationDate: "2026-12-01", Confirmed: true, IncludeInTotal: true,
+				Note: "原有应急金备注",
+			},
+			{
+				ItemID: "b-loan", AccountID: "acc-loan", DisplayName: "房贷", Platform: "建行",
+				ItemType: "liability", Category: "debt", Amount: "800000.00", Currency: "CNY",
+				ValuationDate: "2026-12-01", Confirmed: true, IncludeInTotal: true,
+			},
+			{
+				ItemID: "b-fund-child", AccountID: "acc-alipay", ParentItemID: "b-alipay", DisplayName: "支付宝基金", Platform: "支付宝",
+				ItemType: "asset", Category: "fund", Amount: "60000.00", Currency: "CNY",
+				ValuationDate: "2026-12-01", Confirmed: true, IncludeInTotal: true,
+			},
+		},
+	}
+
+	rawJSON := `{
+		"assistant_reply": "已更新金额并补充备注。",
+		"operations": [
+			{"kind": "upsert_balance", "display_name": "招行储蓄卡", "amount": "220000", "currency": "CNY", "source_quote": "招行涨到22万"},
+			{"kind": "upsert_balance", "display_name": "房贷", "note": "利率 3.45%，2038年到期", "source_quote": "房贷备注利率3.45%"},
+			{"kind": "upsert_balance", "display_name": "支付宝基金", "note": "标普500定投", "source_quote": "支付宝基金备注标普500定投"}
+		],
+		"questions": []
+	}`
+	prop, err := ValidateAndBuildProposal(rawJSON, ectx)
+	if err != nil {
+		t.Fatalf("ValidateAndBuildProposal failed: %v", err)
+	}
+	if len(prop.Operations) != 3 {
+		t.Fatalf("expected 3 ops, got %d (warnings=%v)", len(prop.Operations), prop.Warnings)
+	}
+
+	// 1. Updating amount without specifying note MUST preserve existing note
+	cmb := prop.Operations[0].Balance
+	if cmb.AmountMinor != 220000*100 || cmb.Note != "原有应急金备注" {
+		t.Fatalf("expected CMB amount 22000000 and preserved note, got %+v", cmb)
+	}
+
+	// 2. Note-only update without repeating amount MUST inherit existing amount, currency, item_type, valuation_date
+	loan := prop.Operations[1].Balance
+	if loan.ItemID != "b-loan" || loan.AmountMinor != 800000*100 || loan.ItemType != "liability" || loan.Note != "利率 3.45%，2038年到期" || loan.ValuationDate != "2026-12-01" {
+		t.Fatalf("unexpected note-only loan op: %+v", loan)
+	}
+	if !strings.Contains(prop.Operations[1].Summary, "备注：") {
+		t.Fatalf("expected note preview in summary, got %q", prop.Operations[1].Summary)
+	}
+
+	// 3. Note-only update matching unique child by display_name MUST resolve child's item_id and inherit amount
+	child := prop.Operations[2].Balance
+	if child.ItemID != "b-fund-child" || child.AmountMinor != 60000*100 || child.Note != "标普500定投" {
+		t.Fatalf("unexpected child note-only op: %+v", child)
+	}
+
+	// 4. Long-term mortgage category preserved (including normalizing "mortgage" -> "long_term_debt")
+	mortProp, err := ValidateAndBuildProposal(`{
+		"assistant_reply": "已记录房贷。",
+		"operations": [
+			{"kind": "upsert_balance", "display_name": "公积金房贷", "item_type": "liability", "category": "long_term_debt", "amount": "1200000", "currency": "CNY"},
+			{"kind": "upsert_balance", "display_name": "商业房贷", "category": "mortgage", "amount": "800000", "currency": "CNY"}
+		],
+		"questions": []
+	}`, ectx)
+	if err != nil || len(mortProp.Operations) != 2 {
+		t.Fatalf("expected 2 mortgage balance ops, got err=%v ops=%+v", err, mortProp.Operations)
+	}
+	for _, op := range mortProp.Operations {
+		if op.Balance.ItemType != "liability" || op.Balance.Category != "long_term_debt" {
+			t.Fatalf("expected liability/long_term_debt, got %+v", op.Balance)
+		}
+	}
+}

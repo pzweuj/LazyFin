@@ -561,6 +561,7 @@ var categoryRank = map[string]int{
 	CatOtherAsset:   4,
 	CatUnclassified: 5,
 	CatDebt:         6,
+	CatLongTermDebt: 7,
 }
 
 var directionRank = map[string]int{

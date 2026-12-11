@@ -441,7 +441,7 @@ func TestCSVFormulaInjectionSanitizationAndStatusColumn(t *testing.T) {
 	ds := []YearDataset{{
 		Version: v,
 		Balances: []BalanceItem{
-			{ID: "b1", AccountID: "a1", DisplayName: "=SUM(A1:A2)", Platform: "+招行", ItemType: ItemTypeAsset, Category: CatCash, AmountMinor: 1000 * 100, Currency: "USD", IncludeInTotal: true, SourceQuote: "@evil"},
+			{ID: "b1", AccountID: "a1", DisplayName: "=SUM(A1:A2)", Platform: "+招行", ItemType: ItemTypeAsset, Category: CatCash, AmountMinor: 1000 * 100, Currency: "USD", IncludeInTotal: true, SourceQuote: "@evil", Note: "=利率3.5%"},
 		},
 		Cashflows: []CashflowItem{
 			{ID: "cf1", Direction: DirExpense, Category: "living", Name: "-房租", AmountMinor: 5000 * 100, Currency: "CNY", IncludeInTotal: true},
@@ -453,11 +453,11 @@ func TestCSVFormulaInjectionSanitizationAndStatusColumn(t *testing.T) {
 		t.Fatalf("ExportLedgerCSV: %v", err)
 	}
 	ledgerStr := string(ledgerBytes)
-	if !strings.Contains(ledgerStr, "'=SUM(A1:A2)") || !strings.Contains(ledgerStr, "'+招行") || !strings.Contains(ledgerStr, "'@evil") || !strings.Contains(ledgerStr, "'-房租") {
+	if !strings.Contains(ledgerStr, "'=SUM(A1:A2)") || !strings.Contains(ledgerStr, "'+招行") || !strings.Contains(ledgerStr, "'@evil") || !strings.Contains(ledgerStr, "'=利率3.5%") || !strings.Contains(ledgerStr, "'-房租") {
 		t.Fatalf("expected formula-injection prefixes sanitized in ledger CSV:\n%s", ledgerStr)
 	}
-	if !strings.Contains(ledgerStr, "折算状态") || !strings.Contains(ledgerStr, "缺少汇率") {
-		t.Fatalf("expected dedicated conversion status column with 缺少汇率:\n%s", ledgerStr)
+	if !strings.Contains(ledgerStr, ",备注,") || !strings.Contains(ledgerStr, "折算状态") || !strings.Contains(ledgerStr, "缺少汇率") {
+		t.Fatalf("expected note column and conversion status column with 缺少汇率:\n%s", ledgerStr)
 	}
 
 	pivCF := ComputePivot(PivotRequest{Metric: "cashflow", RowDim: "category", ColDim: "year", ValueMode: "converted"}, ds)
@@ -469,5 +469,48 @@ func TestCSVFormulaInjectionSanitizationAndStatusColumn(t *testing.T) {
 	// Negative numeric net cashflow (-5000.00) must stay pure numeric (NOT prefixed with ')
 	if !strings.Contains(pivStr, "-5000.00") || strings.Contains(pivStr, "'-5000.00") {
 		t.Fatalf("expected negative numeric cell to remain pure numeric in pivot CSV:\n%s", pivStr)
+	}
+}
+
+func TestLongTermDebtLiquidNetWorthAndMonthlyPlanMetrics(t *testing.T) {
+	v := ArchiveVersion{ID: "v-lt", Year: 2026, VersionNo: 1, Status: StatusDraft, ReportCurrency: "CNY"}
+	bals := []BalanceItem{
+		{ID: "a1", AccountID: "acc-1", DisplayName: "现金与理财", ItemType: ItemTypeAsset, Category: CatCash, AmountMinor: 500000 * 100, Currency: "CNY", IncludeInTotal: true},
+		{ID: "d1", AccountID: "acc-2", DisplayName: "信用卡账单", ItemType: ItemTypeLiability, Category: CatDebt, AmountMinor: 20000 * 100, Currency: "CNY", IncludeInTotal: true},
+		{ID: "m1", AccountID: "acc-3", DisplayName: "30年房贷", ItemType: ItemTypeLiability, Category: CatLongTermDebt, AmountMinor: 2000000 * 100, Currency: "CNY", IncludeInTotal: true},
+	}
+	sum, _, _ := ComputeYearSummary(v, bals, nil, nil, nil, nil, nil)
+	if sum.ShortTermLiabilitiesMinor != 20000*100 || sum.LongTermLiabilitiesMinor != 2000000*100 {
+		t.Fatalf("expected short=20k long=2000k, got short=%d long=%d", sum.ShortTermLiabilitiesMinor, sum.LongTermLiabilitiesMinor)
+	}
+	if sum.LiquidNetWorthMinor != 480000*100 || sum.NetWorthMinor != -1520000*100 {
+		t.Fatalf("expected liquid=+480k full=-1520k, got liquid=%d full=%d", sum.LiquidNetWorthMinor, sum.NetWorthMinor)
+	}
+
+	inc := int64(360000 * 100) // 30,000/mo
+	liv := int64(120000 * 100) // 10,000/mo
+	plan := NextYearPlan{
+		ID:                      "p-mo",
+		BaseYear:                2026,
+		TargetYear:              2027,
+		ReportCurrency:          "CNY",
+		OpeningCashMinor:        220000 * 100, // 10 months of 22,000/mo core outflow
+		ExpectedIncomeMinor:     &inc,
+		LivingAndInsuranceMinor: &liv,
+		RegularDebtServiceMinor: 144000 * 100, // 12,000/mo mortgage payment
+		Scenarios:               []PlanScenario{{ID: "s1", Name: "基准", NewInvestmentMinor: 60000 * 100}},
+	}
+	calc := ComputePlan(plan, sum)
+	if calc.MonthlyCoreOutflowMinor == nil || *calc.MonthlyCoreOutflowMinor != 22000*100 {
+		t.Fatalf("expected MonthlyCoreOutflowMinor=2200000, got %v", calc.MonthlyCoreOutflowMinor)
+	}
+	if calc.MonthlySurplusMinor == nil || *calc.MonthlySurplusMinor != 8000*100 {
+		t.Fatalf("expected MonthlySurplusMinor=800000, got %v", calc.MonthlySurplusMinor)
+	}
+	if calc.DebtServiceRatioPct == nil || *calc.DebtServiceRatioPct != 40.0 {
+		t.Fatalf("expected DebtServiceRatioPct=40.0, got %v", calc.DebtServiceRatioPct)
+	}
+	if calc.OpeningCashRunwayMonths == nil || *calc.OpeningCashRunwayMonths != 10.0 {
+		t.Fatalf("expected OpeningCashRunwayMonths=10.0, got %v", calc.OpeningCashRunwayMonths)
 	}
 }

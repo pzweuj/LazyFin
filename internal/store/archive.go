@@ -42,6 +42,7 @@ type BalanceUpsertInput struct {
 	IsUnclassified  bool    `json:"is_unclassified"`
 	SourceType      string  `json:"source_type,omitempty"`
 	SourceQuote     string  `json:"source_quote,omitempty"`
+	Note            string  `json:"note,omitempty"`
 	Confirmed       bool    `json:"confirmed"`
 }
 
@@ -145,7 +146,10 @@ func (s *Store) ListYearOverviews(ctx context.Context) ([]review.YearOverviewIte
 		}
 		if sum.HasBalances {
 			nw := sum.NetWorthMinor
+			lnw := sum.LiquidNetWorthMinor
 			item.NetWorthMinor = &nw
+			item.LiquidNetWorthMinor = &lnw
+			item.LongTermLiabilitiesMinor = sum.LongTermLiabilitiesMinor
 		}
 		if ver.ArchivedAt != nil {
 			item.ArchivedAt = *ver.ArchivedAt
@@ -323,7 +327,7 @@ func carryOverBalancesTx(ctx context.Context, tx *sql.Tx, srcVerID string, prior
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, account_id, parent_item_id, display_name, platform, item_type, category, market,
 		       amount_minor, currency, valuation_date, is_estimated, include_in_total, is_unclassified,
-		       source_quote, sort_order
+		       source_quote, note, sort_order
 		FROM balance_items
 		WHERE version_id = ?
 		ORDER BY CASE WHEN parent_item_id IS NULL THEN 0 ELSE 1 END, sort_order, created_at
@@ -349,6 +353,7 @@ func carryOverBalancesTx(ctx context.Context, tx *sql.Tx, srcVerID string, prior
 		includeInTotal int
 		isUnclassified int
 		sourceQuote    string
+		note           string
 		sortOrder      int
 	}
 	var items []rowData
@@ -356,7 +361,7 @@ func carryOverBalancesTx(ctx context.Context, tx *sql.Tx, srcVerID string, prior
 		var r rowData
 		if err := rows.Scan(&r.oldID, &r.accountID, &r.parentID, &r.displayName, &r.platform, &r.itemType,
 			&r.category, &r.market, &r.amountMinor, &r.currency, &r.valuationDate, &r.isEstimated,
-			&r.includeInTotal, &r.isUnclassified, &r.sourceQuote, &r.sortOrder); err != nil {
+			&r.includeInTotal, &r.isUnclassified, &r.sourceQuote, &r.note, &r.sortOrder); err != nil {
 			return err
 		}
 		items = append(items, r)
@@ -383,11 +388,11 @@ func carryOverBalancesTx(ctx context.Context, tx *sql.Tx, srcVerID string, prior
 			INSERT INTO balance_items(
 				id, version_id, account_id, parent_item_id, display_name, platform, item_type, category, market,
 				amount_minor, currency, valuation_date, confirmed_at, carried_from_year, is_estimated,
-				include_in_total, is_unclassified, source_type, source_quote, sort_order, created_at, updated_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				include_in_total, is_unclassified, source_type, source_quote, note, sort_order, created_at, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, nid, dstVerID, it.accountID, newParent, it.displayName, it.platform, it.itemType, it.category, it.market,
 			it.amountMinor, it.currency, it.valuationDate, priorYear, it.isEstimated,
-			it.includeInTotal, it.isUnclassified, review.SourceCarryOver, quote, it.sortOrder, now, now); err != nil {
+			it.includeInTotal, it.isUnclassified, review.SourceCarryOver, quote, it.note, it.sortOrder, now, now); err != nil {
 			return err
 		}
 	}
@@ -822,11 +827,11 @@ func (s *Store) ensureEditableDraftTx(ctx context.Context, tx *sql.Tx, year int)
 				INSERT INTO balance_items(
 					id, version_id, account_id, parent_item_id, display_name, platform, item_type, category, market,
 					amount_minor, currency, valuation_date, confirmed_at, carried_from_year, is_estimated,
-					include_in_total, is_unclassified, source_type, source_quote, sort_order, created_at, updated_at
-				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					include_in_total, is_unclassified, source_type, source_quote, note, sort_order, created_at, updated_at
+				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`, balIDMap[b.ID], newVerID, b.AccountID, mappedParent, b.DisplayName, b.Platform, b.ItemType, b.Category, b.Market,
 				b.AmountMinor, b.Currency, b.ValuationDate, confAt, carried, boolToInt(b.IsEstimated),
-				boolToInt(b.IncludeInTotal), boolToInt(b.IsUnclassified), b.SourceType, b.SourceQuote, b.SortOrder, now, now); err != nil {
+				boolToInt(b.IncludeInTotal), boolToInt(b.IsUnclassified), b.SourceType, b.SourceQuote, b.Note, b.SortOrder, now, now); err != nil {
 				return review.ArchiveVersion{}, draftForkMaps{}, err
 			}
 		}
@@ -958,11 +963,16 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 		return "", fmt.Errorf("%w: 资产或负债余额不能为负数（负债请直接填正数本金）", ErrInvalidOperation)
 	}
 	platform := strings.TrimSpace(in.Platform)
+	cat := strings.TrimSpace(in.Category)
+	if cat == "mortgage" {
+		cat = review.CatLongTermDebt
+	}
 	itemType := in.ItemType
-	if itemType != review.ItemTypeLiability {
+	if review.IsLiabilityCategory(cat) {
+		itemType = review.ItemTypeLiability
+	} else if itemType != review.ItemTypeLiability {
 		itemType = review.ItemTypeAsset
 	}
-	cat := strings.TrimSpace(in.Category)
 	if cat == "" {
 		if itemType == review.ItemTypeLiability {
 			cat = review.CatDebt
@@ -970,7 +980,7 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 			cat = review.CatOtherAsset
 		}
 	}
-	if itemType == review.ItemTypeLiability {
+	if itemType == review.ItemTypeLiability && !review.IsLiabilityCategory(cat) {
 		cat = review.CatDebt
 	}
 	curr := review.NormalizeCurrency(in.Currency)
@@ -1110,17 +1120,18 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 		carried = *in.CarriedFromYear
 	}
 
+	note := strings.TrimSpace(in.Note)
 	if itemID == "" {
 		itemID = newID()
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO balance_items(
 				id, version_id, account_id, parent_item_id, display_name, platform, item_type, category, market,
 				amount_minor, currency, valuation_date, confirmed_at, carried_from_year, is_estimated,
-				include_in_total, is_unclassified, source_type, source_quote, sort_order, created_at, updated_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+				include_in_total, is_unclassified, source_type, source_quote, note, sort_order, created_at, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
 		`, itemID, versionID, accID, parentVal, displayName, platform, itemType, cat, market,
 			in.AmountMinor, curr, valDate, confirmedAt, carried, boolToInt(in.IsEstimated),
-			boolToInt(include), boolToInt(in.IsUnclassified), srcType, in.SourceQuote, now, now); err != nil {
+			boolToInt(include), boolToInt(in.IsUnclassified), srcType, in.SourceQuote, note, now, now); err != nil {
 			return "", err
 		}
 	} else {
@@ -1129,11 +1140,11 @@ func upsertBalanceItemTx(ctx context.Context, tx *sql.Tx, versionID string, in B
 			UPDATE balance_items
 			SET account_id = ?, parent_item_id = ?, display_name = ?, platform = ?, item_type = ?, category = ?, market = ?,
 			    amount_minor = ?, currency = ?, valuation_date = ?, confirmed_at = ?, carried_from_year = ?,
-			    is_estimated = ?, include_in_total = ?, is_unclassified = ?, source_type = ?, source_quote = ?, updated_at = ?
+			    is_estimated = ?, include_in_total = ?, is_unclassified = ?, source_type = ?, source_quote = ?, note = ?, updated_at = ?
 			WHERE id = ? AND version_id = ?
 		`, accID, parentVal, displayName, platform, itemType, cat, market,
 			in.AmountMinor, curr, valDate, confirmedAt, carried,
-			boolToInt(in.IsEstimated), boolToInt(include), boolToInt(in.IsUnclassified), srcType, in.SourceQuote, now,
+			boolToInt(in.IsEstimated), boolToInt(include), boolToInt(in.IsUnclassified), srcType, in.SourceQuote, note, now,
 			itemID, versionID); err != nil {
 			return "", err
 		}
@@ -1288,6 +1299,51 @@ func reconcileParentTx(ctx context.Context, tx *sql.Tx, versionID, parentID, now
 		return err
 	}
 	return nil
+}
+
+// UpdateBalanceNote updates only the editable note on a balance item (forking a draft if archived)
+// without altering confirmation status, valuation date, amount, or source provenance.
+func (s *Store) UpdateBalanceNote(ctx context.Context, year int, itemID string, note string) (YearDetailResponse, error) {
+	s.mu.Lock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+	ver, forkMaps, err := s.ensureEditableDraftTx(ctx, tx, year)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+	itemID = forkMaps.remapBalanceID(strings.TrimSpace(itemID))
+	now := s.nowISO()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE balance_items
+		SET note = ?, updated_at = ?
+		WHERE id = ? AND version_id = ?
+	`, strings.TrimSpace(note), now, itemID, ver.ID)
+	if err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, ErrNotFound
+	}
+	if err := bumpVersionRevisionTx(ctx, tx, ver.ID, now); err != nil {
+		_ = tx.Rollback()
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		s.mu.Unlock()
+		return YearDetailResponse{}, err
+	}
+	s.mu.Unlock()
+	return s.GetYearDetail(ctx, year, "")
 }
 
 // DeleteBalanceItem deletes a balance item (and reconciles its parent if it was a child).
@@ -2225,7 +2281,7 @@ func listBalancesQuery(ctx context.Context, q queryRower, versionID string) ([]r
 	rows, err := q.QueryContext(ctx, `
 		SELECT id, version_id, account_id, parent_item_id, display_name, platform, item_type, category, market,
 		       amount_minor, currency, valuation_date, confirmed_at, carried_from_year, is_estimated,
-		       include_in_total, is_unclassified, source_type, source_quote,
+		       include_in_total, is_unclassified, source_type, source_quote, note,
 		       frozen_fx_rate_micro, frozen_converted_minor, sort_order, created_at, updated_at
 		FROM balance_items
 		WHERE version_id = ?
@@ -2245,7 +2301,7 @@ func listBalancesQuery(ctx context.Context, q queryRower, versionID string) ([]r
 		if err := rows.Scan(
 			&b.ID, &b.VersionID, &b.AccountID, &parentID, &b.DisplayName, &b.Platform, &b.ItemType, &b.Category, &b.Market,
 			&b.AmountMinor, &b.Currency, &b.ValuationDate, &confAt, &carried, &isEst,
-			&incTotal, &isUnclass, &b.SourceType, &b.SourceQuote,
+			&incTotal, &isUnclass, &b.SourceType, &b.SourceQuote, &b.Note,
 			&frozenFX, &frozenConv, &b.SortOrder, &b.CreatedAt, &b.UpdatedAt,
 		); err != nil {
 			return nil, err

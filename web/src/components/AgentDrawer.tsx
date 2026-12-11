@@ -16,6 +16,7 @@ import {
   buildCurrencyOptions,
   formatRateMicro,
   inputStringToMinor,
+  isLiabilityCategory,
   makeIdempotencyKey,
   minorToInputString,
 } from '../utils/format';
@@ -58,6 +59,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
 }) => {
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
+  const [composerExpanded, setComposerExpanded] = useState(false);
   const [chatMode, setChatMode] = useState<ChatMode>('team');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -88,6 +90,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
   const [dismissedQuestions, setDismissedQuestions] = useState<Set<string>>(new Set());
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const lastAttemptRef = useRef<{ text: string; mode: ChatMode } | null>(null);
 
@@ -98,6 +101,20 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
       abortRef.current?.abort();
     };
   }, []);
+
+  // Auto-grow composer height up to a generous limit and reset cleanly after sending
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    if (!input) {
+      el.style.height = '';
+      return;
+    }
+    el.style.height = 'auto';
+    const maxAuto = composerExpanded ? 460 : 340;
+    const nextHeight = Math.min(el.scrollHeight, maxAuto);
+    el.style.height = `${nextHeight}px`;
+  }, [input, composerExpanded]);
 
   const scrollToBottom = () => {
     requestAnimationFrame(() => {
@@ -171,7 +188,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
 
   const handleSend = async (overrideMsg?: string, modeOverride?: ChatMode) => {
     const text = (overrideMsg ?? input).trim();
-    if (!text || loading) return;
+    if (!text || loading || !llm.configured || needsCloudDisclosure) return;
     const effectiveMode: ChatMode = modeOverride ?? chatMode;
     lastAttemptRef.current = { text, mode: effectiveMode };
 
@@ -769,7 +786,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                                   ? {
                                       ...cur.balance,
                                       category: e.target.value,
-                                      item_type: e.target.value === 'debt' ? 'liability' : 'asset',
+                                      item_type: isLiabilityCategory(e.target.value) ? 'liability' : 'asset',
                                     }
                                   : undefined,
                               }))
@@ -797,6 +814,23 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                             />
                             估算值
                           </label>
+                        </div>
+                        <div className="op-note-row">
+                          <input
+                            className="input"
+                            style={{ padding: '4px 8px', fontSize: 12 }}
+                            value={op.balance.note ?? ''}
+                            onChange={(e) =>
+                              updateOp(op.op_id, (cur) => ({
+                                ...cur,
+                                balance: cur.balance
+                                  ? { ...cur.balance, note: e.target.value }
+                                  : undefined,
+                              }))
+                            }
+                            placeholder="备注（可选，AI 提取或自行补充，如利率、到期日、用途）"
+                            aria-label="资产或负债备注"
+                          />
                         </div>
 
                         {op.balance.children && op.balance.children.length > 0 && (
@@ -862,8 +896,9 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                                                   ? {
                                                       ...c,
                                                       category: nextCat,
-                                                      item_type:
-                                                        nextCat === 'debt' ? 'liability' : 'asset',
+                                                      item_type: isLiabilityCategory(nextCat)
+                                                        ? 'liability'
+                                                        : 'asset',
                                                     }
                                                   : c
                                               ),
@@ -879,6 +914,26 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
                                       </option>
                                     ))}
                                   </select>
+                                  <input
+                                    className="input op-child-note"
+                                    style={{ padding: '4px 7px', fontSize: 11.5 }}
+                                    value={ch.note ?? ''}
+                                    onChange={(e) =>
+                                      updateOp(op.op_id, (cur) => ({
+                                        ...cur,
+                                        balance: cur.balance
+                                          ? {
+                                              ...cur.balance,
+                                              children: cur.balance.children?.map((c, i) =>
+                                                i === idx ? { ...c, note: e.target.value } : c
+                                              ),
+                                            }
+                                          : undefined,
+                                      }))
+                                    }
+                                    placeholder="子项备注（可选）"
+                                    aria-label="子项备注"
+                                  />
                                 </div>
                               );
                             })}
@@ -1229,49 +1284,70 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
 
       <div className="chat-drawer-foot">
         <textarea
-          className="textarea"
-          rows={3}
+          ref={inputRef}
+          className={`textarea chat-composer-input ${composerExpanded ? 'is-expanded' : ''}`}
+          rows={composerExpanded ? 9 : 5}
           placeholder={
             llm.configured
               ? chatMode === 'fast'
                 ? '快速整理模式：直接报账户余额、收支或汇率，由决策角色快速生成草稿……（Ctrl+Enter 发送）'
-                : '向决策角色提问、报余额或聊明年计划……（Ctrl+Enter 发送）'
+                : '向决策角色提问、报余额或聊明年计划……（Enter 换行，Ctrl+Enter 发送）'
               : '尚未配置 Agent 模型，可先在工作台手工编辑'
           }
           value={input}
           disabled={!llm.configured || needsCloudDisclosure || loading}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
-            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+            if (
+              (e.ctrlKey || e.metaKey) &&
+              !e.altKey &&
+              !e.nativeEvent.isComposing &&
+              e.keyCode !== 229 &&
+              (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter')
+            ) {
               e.preventDefault();
               handleSend();
             }
           }}
         />
         <div className="chat-foot-bar">
-          <div className="pill-group" role="group" aria-label="对话模式">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <div className="pill-group" role="group" aria-label="对话模式">
+              <button
+                type="button"
+                className={`pill-btn ${chatMode === 'team' ? 'active' : ''}`}
+                style={{ padding: '2px 8px', fontSize: 11.5 }}
+                disabled={loading}
+                onClick={() => setChatMode('team')}
+                title="正方进取 → 反方审慎 → 决策总结与草稿提取"
+              >
+                团队讨论
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${chatMode === 'fast' ? 'active' : ''}`}
+                style={{ padding: '2px 8px', fontSize: 11.5 }}
+                disabled={loading}
+                onClick={() => setChatMode('fast')}
+                title="跳过正反方辩论，直通决策角色快速整理账本草稿"
+              >
+                快速整理
+              </button>
+            </div>
             <button
               type="button"
-              className={`pill-btn ${chatMode === 'team' ? 'active' : ''}`}
-              style={{ padding: '2px 8px', fontSize: 11.5 }}
-              disabled={loading}
-              onClick={() => setChatMode('team')}
-              title="正方进取 → 反方审慎 → 决策总结与草稿提取"
+              className="btn btn-ghost btn-sm"
+              style={{ padding: '2px 7px', fontSize: 11.5 }}
+              onClick={() => setComposerExpanded((v) => !v)}
+              title={composerExpanded ? '恢复默认输入框高度' : '放大输入框以便输入长段复盘内容'}
             >
-              团队讨论
-            </button>
-            <button
-              type="button"
-              className={`pill-btn ${chatMode === 'fast' ? 'active' : ''}`}
-              style={{ padding: '2px 8px', fontSize: 11.5 }}
-              disabled={loading}
-              onClick={() => setChatMode('fast')}
-              title="跳过正反方辩论，直通决策角色快速整理账本草稿"
-            >
-              快速整理
+              {composerExpanded ? '收起输入框' : '放大输入框'}
             </button>
           </div>
-          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <span className="chat-shortcut-hint">
+              <kbd className="kbd-key">Ctrl</kbd>+<kbd className="kbd-key">Enter</kbd> 发送
+            </span>
             {loading && (
               <button
                 type="button"
@@ -1286,6 +1362,7 @@ export const AgentDrawer: React.FC<AgentDrawerProps> = ({
               className="btn btn-primary btn-sm"
               disabled={!llm.configured || needsCloudDisclosure || loading || !input.trim()}
               onClick={() => handleSend()}
+              title="发送（Ctrl+Enter）"
             >
               {loading ? (chatMode === 'fast' ? '整理中...' : '团队讨论中...') : '发送'}
             </button>

@@ -902,3 +902,145 @@ func TestCopyPriorRecurringCashflows(t *testing.T) {
 		}
 	}
 }
+
+func TestBalanceNoteCRUDCarryOverForkAndAgentChildUpdate(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "balance-notes.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	_, _ = st.EnsureYearArchive(ctx, 2026, "CNY")
+	d1, err := st.UpsertBalanceItem(ctx, 2026, BalanceUpsertInput{
+		DisplayName: "房贷", Platform: "建行", ItemType: "liability", Category: "debt",
+		AmountMinor: 800000 * 100, Currency: "CNY", ValuationDate: "2026-12-10",
+		Note: "利率 3.45%，2038年到期", SourceQuote: "原话摘录", Confirmed: true,
+	})
+	if err != nil {
+		t.Fatalf("upsert balance with note: %v", err)
+	}
+	if d1.Balances[0].Note != "利率 3.45%，2038年到期" {
+		t.Fatalf("expected note saved, got %q", d1.Balances[0].Note)
+	}
+
+	// Archive v1, then UpdateBalanceNote -> must fork v2 while keeping v1 immutable & preserving source_quote
+	arch1, err := st.ArchiveYear(ctx, 2026)
+	if err != nil {
+		t.Fatalf("archive 2026: %v", err)
+	}
+	v2, err := st.UpdateBalanceNote(ctx, 2026, arch1.Balances[0].ID, "LPR 调整后 3.30%")
+	if err != nil {
+		t.Fatalf("UpdateBalanceNote on archived: %v", err)
+	}
+	if v2.Version.VersionNo != 2 || v2.Version.Status != review.StatusDraft {
+		t.Fatalf("expected forked draft v2, got %+v", v2.Version)
+	}
+	if v2.Balances[0].Note != "LPR 调整后 3.30%" || v2.Balances[0].SourceQuote != "原话摘录" {
+		t.Fatalf("expected updated note with preserved source_quote, got note=%q quote=%q", v2.Balances[0].Note, v2.Balances[0].SourceQuote)
+	}
+	v1Reload, _ := st.GetYearDetail(ctx, 2026, arch1.Version.ID)
+	if v1Reload.Balances[0].Note != "利率 3.45%，2038年到期" {
+		t.Fatalf("v1 frozen note mutated: %q", v1Reload.Balances[0].Note)
+	}
+
+	// Archive v2, create 2027 -> note must carry over, and UpdateBalanceNote on carried-over item must NOT auto-confirm it
+	_, _ = st.ArchiveYear(ctx, 2026)
+	y27, err := st.EnsureYearArchive(ctx, 2027, "CNY")
+	if err != nil {
+		t.Fatalf("ensure 2027: %v", err)
+	}
+	if len(y27.Balances) != 1 || y27.Balances[0].Note != "LPR 调整后 3.30%" || y27.Balances[0].ConfirmedAt != nil {
+		t.Fatalf("expected carried-over unconfirmed item with note, got %+v", y27.Balances)
+	}
+	y27Note, err := st.UpdateBalanceNote(ctx, 2027, y27.Balances[0].ID, "准备今年提前还 10 万")
+	if err != nil {
+		t.Fatalf("update carried-over note: %v", err)
+	}
+	if y27Note.Balances[0].Note != "准备今年提前还 10 万" || y27Note.Balances[0].ConfirmedAt != nil {
+		t.Fatalf("UpdateBalanceNote must preserve unconfirmed carry-over status, got %+v", y27Note.Balances[0])
+	}
+
+	// Parent + child balance: Agent ConfirmProposal updating child note must preserve parent_item_id
+	dParent, _ := st.UpsertBalanceItem(ctx, 2027, BalanceUpsertInput{
+		DisplayName: "支付宝", Platform: "支付宝", ItemType: "asset", Category: "other_asset",
+		AmountMinor: 100000 * 100, Currency: "CNY", Confirmed: true,
+	})
+	var pID string
+	for _, b := range dParent.Balances {
+		if b.DisplayName == "支付宝" {
+			pID = b.ID
+		}
+	}
+	dChild, _ := st.UpsertBalanceItem(ctx, 2027, BalanceUpsertInput{
+		ParentItemID: &pID, DisplayName: "支付宝基金", Platform: "支付宝", ItemType: "asset", Category: "fund",
+		AmountMinor: 60000 * 100, Currency: "CNY", Confirmed: true,
+	})
+	var child review.BalanceItem
+	for _, b := range dChild.Balances {
+		if b.DisplayName == "支付宝基金" {
+			child = b
+		}
+	}
+	conf, err := st.ConfirmProposal(ctx, 2027, ConfirmRequest{
+		VersionID:        dChild.Version.ID,
+		ExpectedRevision: dChild.Version.Revision,
+		IdempotencyKey:   "child-note-update",
+		Operations: []CandidateOperation{{
+			OpID: "op-child-note", Kind: "upsert_balance", Selected: true,
+			Balance: &CandidateBalanceOp{
+				ItemID: child.ID, AccountID: child.AccountID, DisplayName: child.DisplayName,
+				Platform: child.Platform, ItemType: child.ItemType, Category: child.Category,
+				AmountMinor: child.AmountMinor, Currency: child.Currency, ValuationDate: child.ValuationDate,
+				Note: "主要定投纳指 100",
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("confirm child note update: %v", err)
+	}
+	var foundChild bool
+	for _, b := range conf.Detail.Balances {
+		if b.ID == child.ID {
+			foundChild = true
+			if b.ParentItemID == nil || *b.ParentItemID != pID {
+				t.Fatalf("child detached from parent after AI note update: %+v", b)
+			}
+			if b.Note != "主要定投纳指 100" {
+				t.Fatalf("expected child note updated, got %q", b.Note)
+			}
+		}
+	}
+	if !foundChild {
+		t.Fatalf("child balance missing after confirm")
+	}
+
+	// Verify long_term_debt category is preserved and reflected in YearOverviewItem
+	dMort, err := st.UpsertBalanceItem(ctx, 2027, BalanceUpsertInput{
+		DisplayName: "30年按揭房贷", Platform: "工行", ItemType: "liability", Category: review.CatLongTermDebt,
+		AmountMinor: 1800000 * 100, Currency: "CNY", Confirmed: true,
+	})
+	if err != nil {
+		t.Fatalf("upsert long_term_debt: %v", err)
+	}
+	if dMort.Summary.LongTermLiabilitiesMinor != 1800000*100 {
+		t.Fatalf("expected LongTermLiabilitiesMinor=180000000, got %d", dMort.Summary.LongTermLiabilitiesMinor)
+	}
+	ovs, err := st.ListYearOverviews(ctx)
+	if err != nil {
+		t.Fatalf("list overviews: %v", err)
+	}
+	var saw2027Overview bool
+	for _, ov := range ovs {
+		if ov.Year == 2027 {
+			saw2027Overview = true
+			if ov.LongTermLiabilitiesMinor != 1800000*100 || ov.LiquidNetWorthMinor == nil {
+				t.Fatalf("expected overview to carry LongTermLiabilitiesMinor & LiquidNetWorthMinor, got %+v", ov)
+			}
+		}
+	}
+	if !saw2027Overview {
+		t.Fatalf("expected 2027 overview")
+	}
+}

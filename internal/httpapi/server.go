@@ -232,6 +232,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/years/{year}/savings", s.handleUpdateSavings)
 
 	s.mux.HandleFunc("POST /api/years/{year}/balances", s.handleUpsertBalance)
+	s.mux.HandleFunc("PUT /api/years/{year}/balances/{id}/note", s.handleUpdateBalanceNote)
 	s.mux.HandleFunc("DELETE /api/years/{year}/balances/{id}", s.handleDeleteBalance)
 	s.mux.HandleFunc("POST /api/years/{year}/balances/confirm-carry-over", s.handleConfirmCarryOver)
 
@@ -705,6 +706,32 @@ func (s *Server) handleUpsertBalance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func (s *Server) handleUpdateBalanceNote(w http.ResponseWriter, r *http.Request) {
+	year, err := parseYearParam(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效年份")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "缺少余额项 ID")
+		return
+	}
+	var body struct {
+		Note string `json:"note"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	detail, err := s.store.UpdateBalanceNote(r.Context(), year, id, body.Note)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
 func (s *Server) handleDeleteBalance(w http.ResponseWriter, r *http.Request) {
 	year, err := parseYearParam(r)
 	if err != nil {
@@ -1025,6 +1052,7 @@ func (s *Server) buildExtractContext(ctx context.Context, year int, detail store
 			CarriedFromYear: b.CarriedFromYear,
 			Confirmed:       b.ConfirmedAt != nil,
 			IncludeInTotal:  b.IncludeInTotal,
+			Note:            truncateRunes(b.Note, 160),
 		})
 	}
 	cfRefs := make([]agent.CompactCashflowRef, 0, len(detail.Cashflows))
@@ -1123,11 +1151,18 @@ func (s *Server) buildExtractContext(ctx context.Context, year int, detail store
 			}
 			nextPlanNote = strings.Join(parts, "，")
 		}
+		var longTermDebtStr, liquidNetWorthStr string
+		if detail.Summary.LongTermLiabilitiesMinor > 0 {
+			longTermDebtStr = review.FormatMinorPlain(detail.Summary.LongTermLiabilitiesMinor, reportCurr) + " " + reportCurr
+			liquidNetWorthStr = review.FormatMinorPlain(detail.Summary.LiquidNetWorthMinor, reportCurr) + " " + reportCurr
+		}
 		sumRef = &agent.CompactSummaryRef{
-			TotalAssets:      review.FormatMinorPlain(detail.Summary.TotalAssetsMinor, reportCurr) + " " + reportCurr,
-			TotalLiabilities: review.FormatMinorPlain(detail.Summary.TotalLiabilitiesMinor, reportCurr) + " " + reportCurr,
-			NetWorth:         review.FormatMinorPlain(detail.Summary.NetWorthMinor, reportCurr) + " " + reportCurr,
-			ConfirmedCash:    review.FormatMinorPlain(detail.Summary.ConfirmedCashMinor, reportCurr) + " " + reportCurr,
+			TotalAssets:         review.FormatMinorPlain(detail.Summary.TotalAssetsMinor, reportCurr) + " " + reportCurr,
+			TotalLiabilities:    review.FormatMinorPlain(detail.Summary.TotalLiabilitiesMinor, reportCurr) + " " + reportCurr,
+			LongTermLiabilities: longTermDebtStr,
+			NetWorth:            review.FormatMinorPlain(detail.Summary.NetWorthMinor, reportCurr) + " " + reportCurr,
+			LiquidNetWorth:      liquidNetWorthStr,
+			ConfirmedCash:       review.FormatMinorPlain(detail.Summary.ConfirmedCashMinor, reportCurr) + " " + reportCurr,
 			TotalIncome:      totalInc,
 			TotalExpense:     totalExp,
 			DerivedSavings:   derivedSav,

@@ -286,7 +286,9 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
           <div className="notice-text">
             当前正在查看 <strong>{year} 年档案</strong>
             {summary.has_balances
-              ? `（期末净资产 ${formatMoney(summary.net_worth_minor, reportCurr)} ${reportCurr}）`
+              ? (summary.long_term_liabilities_minor ?? 0) > 0
+                ? `（金融净值 ${formatMoney(summary.liquid_net_worth_minor ?? summary.net_worth_minor, reportCurr)} ${reportCurr}）`
+                : `（期末净资产 ${formatMoney(summary.net_worth_minor, reportCurr)} ${reportCurr}）`
               : ''}
             。准备好做今年的年度复盘了吗？已确认账户将作为参考自动带入。
           </div>
@@ -538,6 +540,9 @@ export const AnnualReviewPage: React.FC<AnnualReviewPageProps> = ({
           activeYear={year}
           totalAssetsMinor={summary.total_assets_minor}
           totalLiabilitiesMinor={summary.total_liabilities_minor}
+          shortTermLiabilitiesMinor={summary.short_term_liabilities_minor}
+          longTermLiabilitiesMinor={summary.long_term_liabilities_minor}
+          liquidNetWorthMinor={summary.liquid_net_worth_minor}
           reportCurrency={reportCurr}
         />
       </section>

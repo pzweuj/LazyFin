@@ -66,13 +66,18 @@ export function formatRateMicro(rateMicro: number | undefined | null): string {
   return String(Number((rateMicro / 1_000_000).toFixed(6)));
 }
 
+export function isLiabilityCategory(cat: string): boolean {
+  return cat === 'debt' || cat === 'long_term_debt';
+}
+
 export function categoryLabel(cat: string): string {
   const map: Record<string, string> = {
     cash: '现金',
     stock: '股票',
     fund: '基金',
     other_asset: '其他资产',
-    debt: '负债',
+    debt: '短期/其他负债',
+    long_term_debt: '长期房贷/按揭',
     unclassified: '未分类',
     salary: '工资薪金',
     bonus: '奖金分红',
@@ -98,6 +103,8 @@ export function categoryTagClass(cat: string): string {
       return 'tag tag-fund';
     case 'debt':
       return 'tag tag-debt';
+    case 'long_term_debt':
+      return 'tag tag-neutral';
     case 'unclassified':
       return 'tag tag-warn';
     default:
@@ -230,7 +237,8 @@ export const ASSET_CATEGORIES = [
   { value: 'stock', label: '股票' },
   { value: 'fund', label: '基金' },
   { value: 'other_asset', label: '其他资产' },
-  { value: 'debt', label: '负债' },
+  { value: 'debt', label: '短期/其他负债' },
+  { value: 'long_term_debt', label: '长期房贷/按揭' },
 ];
 
 export const CASHFLOW_CATEGORIES: Record<string, { value: string; label: string }[]> = {

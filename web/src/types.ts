@@ -76,6 +76,8 @@ export interface YearOverviewItem {
   daily_seq?: number;
   version_label: string;
   net_worth_minor?: number;
+  liquid_net_worth_minor?: number;
+  long_term_liabilities_minor?: number;
   is_partial: boolean;
   has_balances: boolean;
   updated_at: string;
@@ -140,6 +142,7 @@ export interface BalanceItem {
   is_unclassified: boolean;
   source_type: string;
   source_quote: string;
+  note?: string;
   converted_minor?: number;
   fx_rate_micro?: number;
   fx_rate_date?: string;
@@ -249,7 +252,10 @@ export interface YearSummary {
   report_currency: string;
   total_assets_minor: number;
   total_liabilities_minor: number;
+  short_term_liabilities_minor?: number;
+  long_term_liabilities_minor?: number;
   net_worth_minor: number;
+  liquid_net_worth_minor?: number;
   confirmed_cash_minor: number;
   total_cash_minor: number;
   has_balances: boolean;
@@ -313,6 +319,7 @@ export interface CandidateBalanceOp {
   valuation_date: string;
   is_estimated: boolean;
   source_quote: string;
+  note?: string;
   children?: CandidateBalanceOp[];
 }
 
@@ -539,5 +546,12 @@ export interface PlanCalculation {
   warnings?: string[];
   effective_income_minor?: number;
   pre_allocation_cash_minor?: number;
+  monthly_effective_income_minor?: number;
+  monthly_living_minor?: number;
+  monthly_regular_debt_minor?: number;
+  monthly_core_outflow_minor?: number;
+  monthly_surplus_minor?: number;
+  debt_service_ratio_pct?: number;
+  opening_cash_runway_months?: number;
   scenarios: ScenarioCalculation[];
 }

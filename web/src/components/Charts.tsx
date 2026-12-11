@@ -166,6 +166,9 @@ interface TrajectoryProps {
   activeYear: number;
   totalAssetsMinor: number;
   totalLiabilitiesMinor: number;
+  shortTermLiabilitiesMinor?: number;
+  longTermLiabilitiesMinor?: number;
+  liquidNetWorthMinor?: number;
   reportCurrency: string;
 }
 
@@ -174,9 +177,13 @@ export const NetWorthTrajectoryChart: React.FC<TrajectoryProps> = ({
   activeYear,
   totalAssetsMinor,
   totalLiabilitiesMinor,
+  shortTermLiabilitiesMinor,
+  longTermLiabilitiesMinor = 0,
+  liquidNetWorthMinor,
   reportCurrency,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [curveScope, setCurveScope] = useState<'liquid' | 'total'>('liquid');
 
   const allBalanceYears = [...years]
     .filter((y) => y.has_balances && y.net_worth_minor !== undefined)
@@ -187,22 +194,28 @@ export const NetWorthTrajectoryChart: React.FC<TrajectoryProps> = ({
   );
   const excludedOtherCurrencyCount = allBalanceYears.length - points.length;
 
-  // If fewer than 2 same-currency years have balances, show a sleek Asset vs Liability Leverage Meter
+  // If fewer than 2 same-currency years have balances, show a sleek Asset vs Liability Health Meter
   // (never plot heterogeneous currencies with different exchange rates or decimal digits on the same Y-axis!)
   if (points.length < 2) {
-    const gross = totalAssetsMinor + totalLiabilitiesMinor;
+    const hasLongTerm = longTermLiabilitiesMinor > 0;
+    const shortDebt = shortTermLiabilitiesMinor ?? totalLiabilitiesMinor;
+    const liqNW = liquidNetWorthMinor ?? totalAssetsMinor - shortDebt;
+    const barDebt = hasLongTerm ? shortDebt : totalLiabilitiesMinor;
+    const gross = totalAssetsMinor + barDebt;
     const assetPct = gross > 0 ? (totalAssetsMinor / gross) * 100 : 100;
-    const debtPct = gross > 0 ? (totalLiabilitiesMinor / gross) * 100 : 0;
+    const debtPct = gross > 0 ? (barDebt / gross) * 100 : 0;
     const debtRatio = totalAssetsMinor > 0 ? (totalLiabilitiesMinor / totalAssetsMinor) * 100 : 0;
 
     return (
       <div className="chart-card">
         <div className="chart-head">
-          <span className="chart-title">资产负债健康度</span>
+          <span className="chart-title">
+            {hasLongTerm ? '金融资产与长期房贷' : '资产负债健康度'}
+          </span>
           <span className="muted" style={{ fontSize: 12 }}>
             {excludedOtherCurrencyCount > 0
               ? `其余 ${excludedOtherCurrencyCount} 个年份报告币种不同，不混画同轴曲线`
-              : '多年度后将自动切换为净资产走势曲线'}
+              : '多年度后将自动切换为走势曲线'}
           </span>
         </div>
 
@@ -217,10 +230,14 @@ export const NetWorthTrajectoryChart: React.FC<TrajectoryProps> = ({
               }}
             >
               <span>
-                总资产 <strong className="num-inline pos">{formatMoney(totalAssetsMinor, reportCurrency)}</strong>
+                {hasLongTerm ? '金融总资产' : '总资产'}{' '}
+                <strong className="num-inline pos">{formatMoney(totalAssetsMinor, reportCurrency)}</strong>
               </span>
               <span>
-                总负债 <strong className="num-inline neg">{formatMoney(totalLiabilitiesMinor, reportCurrency)}</strong>
+                {hasLongTerm ? '短期负债' : '总负债'}{' '}
+                <strong className={`num-inline ${barDebt > 0 ? 'neg' : ''}`}>
+                  {formatMoney(barDebt, reportCurrency)}
+                </strong>
               </span>
             </div>
             <div
@@ -260,22 +277,51 @@ export const NetWorthTrajectoryChart: React.FC<TrajectoryProps> = ({
               borderTop: '1px solid var(--line-hairline)',
             }}
           >
-            <div>
-              <div className="muted" style={{ fontSize: 11.5 }}>
-                资产负债率
-              </div>
-              <div className="num-inline" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
-                {debtRatio.toFixed(1)}%
-              </div>
-            </div>
-            <div>
-              <div className="muted" style={{ fontSize: 11.5 }}>
-                净资产占比
-              </div>
-              <div className="num-inline pos" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
-                {Math.max(0, 100 - debtRatio).toFixed(1)}%
-              </div>
-            </div>
+            {hasLongTerm ? (
+              <>
+                <div>
+                  <div className="muted" style={{ fontSize: 11.5 }}>
+                    金融净值（不含长期房贷）
+                  </div>
+                  <div
+                    className={`num-inline ${liqNW < 0 ? 'neg' : 'pos'}`}
+                    style={{ fontSize: 17, fontWeight: 700, marginTop: 2 }}
+                  >
+                    {formatMoney(liqNW, reportCurrency)}
+                  </div>
+                </div>
+                <div>
+                  <div className="muted" style={{ fontSize: 11.5 }}>
+                    长期房贷余额（分期摊还）
+                  </div>
+                  <div className="num-inline" style={{ fontSize: 17, fontWeight: 700, marginTop: 2 }}>
+                    {formatMoney(longTermLiabilitiesMinor, reportCurrency)}
+                  </div>
+                  <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                    规划明年重在月供占收入比
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <div className="muted" style={{ fontSize: 11.5 }}>
+                    资产负债率
+                  </div>
+                  <div className="num-inline" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
+                    {debtRatio.toFixed(1)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="muted" style={{ fontSize: 11.5 }}>
+                    净资产占比
+                  </div>
+                  <div className="num-inline pos" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
+                    {Math.max(0, 100 - debtRatio).toFixed(1)}%
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -283,20 +329,25 @@ export const NetWorthTrajectoryChart: React.FC<TrajectoryProps> = ({
   }
 
   // TradingView-style multi-year Area/Line Chart
+  const hasAnyLongTerm = points.some((p) => (p.long_term_liabilities_minor ?? 0) > 0);
+  const useLiquidCurve = hasAnyLongTerm && curveScope === 'liquid';
+  const pointValue = (p: YearOverviewItem) =>
+    useLiquidCurve ? (p.liquid_net_worth_minor ?? p.net_worth_minor ?? 0) : (p.net_worth_minor ?? 0);
+
   const w = 420;
   const h = 152;
   const padX = 28;
   const padY = 20;
 
-  const vals = points.map((p) => p.net_worth_minor || 0);
+  const vals = points.map(pointValue);
   const minVal = Math.min(...vals, 0);
   const maxVal = Math.max(...vals, 1);
   const span = maxVal - minVal || 1;
 
   const coords = points.map((p, i) => {
     const x = padX + (i / (points.length - 1)) * (w - padX * 2);
-    const y = h - padY - (((p.net_worth_minor || 0) - minVal) / span) * (h - padY * 2);
-    return { x, y, item: p };
+    const y = h - padY - ((pointValue(p) - minVal) / span) * (h - padY * 2);
+    return { x, y, item: p, val: pointValue(p) };
   });
 
   const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x} ${c.y}`).join(' ');
@@ -308,19 +359,41 @@ export const NetWorthTrajectoryChart: React.FC<TrajectoryProps> = ({
 
   return (
     <div className="chart-card">
-      <div className="chart-head">
+      <div className="chart-head" style={{ flexWrap: 'wrap', gap: 6 }}>
         <span className="chart-title">
-          跨年净资产走势
+          {useLiquidCurve ? '跨年金融净值走势' : '跨年净资产走势'}
           {excludedOtherCurrencyCount > 0 && (
             <span className="muted" style={{ fontSize: 11, fontWeight: 400, marginLeft: 6 }}>
               仅同币种 {normReportCurr}
             </span>
           )}
         </span>
-        <span className="num-inline" style={{ fontSize: 12.5, fontWeight: 600 }}>
-          {focused.item.year} 年：{formatMoney(focused.item.net_worth_minor, focused.item.report_currency)}{' '}
-          {focused.item.report_currency}
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {hasAnyLongTerm && (
+            <div className="pill-group">
+              <button
+                type="button"
+                className={`pill-btn ${curveScope === 'liquid' ? 'active' : ''}`}
+                style={{ padding: '1px 7px', fontSize: 11 }}
+                onClick={() => setCurveScope('liquid')}
+              >
+                金融净值
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${curveScope === 'total' ? 'active' : ''}`}
+                style={{ padding: '1px 7px', fontSize: 11 }}
+                onClick={() => setCurveScope('total')}
+              >
+                全口径
+              </button>
+            </div>
+          )}
+          <span className="num-inline" style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {focused.item.year} 年：{formatMoney(focused.val, focused.item.report_currency)}{' '}
+            {focused.item.report_currency}
+          </span>
+        </div>
       </div>
 
       <svg width="100%" viewBox={`0 0 ${w} ${h}`} style={{ overflow: 'visible' }}>

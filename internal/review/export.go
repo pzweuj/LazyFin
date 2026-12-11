@@ -43,6 +43,7 @@ func ExportLedgerCSV(datasets []YearDataset) ([]byte, error) {
 		"沿用年份",
 		"来源类型",
 		"来源说明",
+		"备注",
 		"账户ID",
 	}
 	if err := w.Write(header); err != nil {
@@ -130,6 +131,7 @@ func ExportLedgerCSV(datasets []YearDataset) ([]byte, error) {
 				carried,
 				sourceTypeCN(b.SourceType),
 				sanitizeCSVText(b.SourceQuote),
+				sanitizeCSVText(b.Note),
 				b.AccountID,
 			}
 			if err := w.Write(row); err != nil {
@@ -176,6 +178,7 @@ func ExportLedgerCSV(datasets []YearDataset) ([]byte, error) {
 				"",
 				sourceTypeCN(cf.SourceType),
 				sanitizeCSVText(cf.SourceQuote),
+				"",
 				"",
 			}
 			if err := w.Write(row); err != nil {

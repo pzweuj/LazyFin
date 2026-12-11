@@ -69,34 +69,64 @@ export const ReviewSummarySection: React.FC<ReviewSummarySectionProps> = ({
 
   const yoy = summary.yoy;
   const showRawYoY = yoy.has_prior && !yoy.comparable && yoy.scope_changed && yoy.raw_delta_minor !== undefined;
+  const longTermDebt = summary.long_term_liabilities_minor ?? 0;
+  const shortTermDebt = summary.short_term_liabilities_minor ?? summary.total_liabilities_minor;
+  const liquidNetWorth = summary.liquid_net_worth_minor ?? summary.net_worth_minor;
+  const hasLongTermDebt = longTermDebt > 0;
+  const primaryNetWorth = hasLongTermDebt ? liquidNetWorth : summary.net_worth_minor;
 
   return (
     <>
       <section className="kpi-grid" aria-label="年度摘要">
-        {/* 1. Net Worth */}
+        {/* 1. Net Worth (prioritizes Financial Net Worth when long-term mortgage exists) */}
         <div
           className={`kpi-card accent-blue ${summaryInspect === 'net_worth' ? 'active' : ''}`}
           onClick={() => setSummaryInspect(summaryInspect === 'net_worth' ? null : 'net_worth')}
         >
           <div className="kpi-label">
-            <span>期末净资产 ({reportCurr})</span>
-            {summary.is_partial && <span className="tag tag-warn">已知部分</span>}
+            <span>{hasLongTermDebt ? `金融净值 (${reportCurr})` : `期末净资产 (${reportCurr})`}</span>
+            <span style={{ display: 'inline-flex', gap: 4 }}>
+              {hasLongTermDebt && <span className="tag tag-neutral">不含长期房贷</span>}
+              {summary.is_partial && <span className="tag tag-warn">已知部分</span>}
+            </span>
           </div>
-          <div className={`kpi-value ${summary.has_balances && summary.net_worth_minor < 0 ? 'neg' : ''}`}>
-            {summary.has_balances ? formatMoney(summary.net_worth_minor, reportCurr) : '未知'}
+          <div className={`kpi-value ${summary.has_balances && primaryNetWorth < 0 ? 'neg' : ''}`}>
+            {summary.has_balances ? formatMoney(primaryNetWorth, reportCurr) : '未知'}
           </div>
           <div className="kpi-sub">
             {summary.has_balances ? (
-              <>
-                <span>资产 {formatMoney(summary.total_assets_minor, reportCurr)}</span>
-                <span>·</span>
-                <span>负债 {formatMoney(summary.total_liabilities_minor, reportCurr)}</span>
-                {summary.estimated_count > 0 && (
-                  <span className="tag tag-warn" style={{ padding: '0 6px', fontSize: 10.5 }}>
-                    含 {summary.estimated_count} 项估算
+              hasLongTermDebt ? (
+                <>
+                  <span>资产 {formatMoney(summary.total_assets_minor, reportCurr)}</span>
+                  {shortTermDebt > 0 && (
+                    <>
+                      <span>·</span>
+                      <span>短期负债 {formatMoney(shortTermDebt, reportCurr)}</span>
+                    </>
+                  )}
+                  <span>·</span>
+                  <span>长期房贷 {formatMoney(longTermDebt, reportCurr)}</span>
+                  <span className="muted">
+                    （全口径 {formatMoney(summary.net_worth_minor, reportCurr)}，未含房产估值）
                   </span>
-                )}
-              </>
+                  {summary.estimated_count > 0 && (
+                    <span className="tag tag-warn" style={{ padding: '0 6px', fontSize: 10.5 }}>
+                      含 {summary.estimated_count} 项估算
+                    </span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <span>资产 {formatMoney(summary.total_assets_minor, reportCurr)}</span>
+                  <span>·</span>
+                  <span>负债 {formatMoney(summary.total_liabilities_minor, reportCurr)}</span>
+                  {summary.estimated_count > 0 && (
+                    <span className="tag tag-warn" style={{ padding: '0 6px', fontSize: 10.5 }}>
+                      含 {summary.estimated_count} 项估算
+                    </span>
+                  )}
+                </>
+              )
             ) : (
               '尚未记录资产或负债余额'
             )}
@@ -248,32 +278,51 @@ export const ReviewSummarySection: React.FC<ReviewSummarySectionProps> = ({
           </div>
 
           {summaryInspect === 'net_worth' && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
-              {categories.map((c) => (
-                <div
-                  key={`${c.item_type}:${c.category}`}
-                  style={{
-                    padding: '8px 12px',
-                    border: '1px solid var(--line-hairline)',
-                    borderRadius: 6,
-                    minWidth: 150,
-                  }}
-                >
-                  <div className="tag-row" style={{ marginBottom: 4 }}>
-                    <span className={categoryTagClass(c.category)}>{c.label}</span>
-                    {c.has_estimated && <span className="tag tag-warn">含估算</span>}
-                    {c.has_missing_fx && <span className="tag tag-warn">缺汇率</span>}
-                  </div>
-                  <div className="num-inline" style={{ fontWeight: 600, fontSize: 15 }}>
-                    {c.item_type === 'liability' ? '-' : ''}
-                    {formatMoney(c.total_minor, reportCurr)} {reportCurr}
-                  </div>
-                  <div className="muted" style={{ fontSize: 11.5 }}>
-                    {c.item_count} 项计入汇总
-                  </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {hasLongTermDebt && (
+                <div className="secondary" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
+                  金融净值（总资产 − 短期负债）：
+                  <strong className="num-inline">
+                    {formatMoney(liquidNetWorth, reportCurr)} {reportCurr}
+                  </strong>
+                  {' · '}长期房贷/按揭：
+                  <strong className="num-inline">
+                    {formatMoney(longTermDebt, reportCurr)} {reportCurr}
+                  </strong>
+                  {' · '}全口径净资产：
+                  <strong className="num-inline">
+                    {formatMoney(summary.net_worth_minor, reportCurr)} {reportCurr}
+                  </strong>
+                  （长期按揭分期摊还且通常未计入自住房估值，规划明年请重点看「明年计划」中的每月刚性支出与现金安全垫。）
                 </div>
-              ))}
-              {categories.length === 0 && <div className="muted">暂无已计入项目</div>}
+              )}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
+                {categories.map((c) => (
+                  <div
+                    key={`${c.item_type}:${c.category}`}
+                    style={{
+                      padding: '8px 12px',
+                      border: '1px solid var(--line-hairline)',
+                      borderRadius: 6,
+                      minWidth: 150,
+                    }}
+                  >
+                    <div className="tag-row" style={{ marginBottom: 4 }}>
+                      <span className={categoryTagClass(c.category)}>{c.label}</span>
+                      {c.has_estimated && <span className="tag tag-warn">含估算</span>}
+                      {c.has_missing_fx && <span className="tag tag-warn">缺汇率</span>}
+                    </div>
+                    <div className="num-inline" style={{ fontWeight: 600, fontSize: 15 }}>
+                      {c.item_type === 'liability' ? '-' : ''}
+                      {formatMoney(c.total_minor, reportCurr)} {reportCurr}
+                    </div>
+                    <div className="muted" style={{ fontSize: 11.5 }}>
+                      {c.item_count} 项计入汇总
+                    </div>
+                  </div>
+                ))}
+                {categories.length === 0 && <div className="muted">暂无已计入项目</div>}
+              </div>
             </div>
           )}
 

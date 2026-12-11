@@ -10,6 +10,7 @@ import {
   formatMoney,
   formatRateMicro,
   inputStringToMinor,
+  isLiabilityCategory,
   minorToInputString,
   sourceTypeLabel,
   todayISO,
@@ -61,7 +62,13 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
   const [balCurr, setBalCurr] = useState(reportCurr);
   const [balDate, setBalDate] = useState(todayISO());
   const [balEst, setBalEst] = useState(false);
+  const [balNote, setBalNote] = useState('');
   const [balQuote, setBalQuote] = useState('');
+
+  // Quick inline note editing state
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
 
   // FX quick editor
   const [showFXForm, setShowFXForm] = useState(false);
@@ -85,6 +92,11 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
       openQuickFX(quickFXRequest.currency);
     }
   }, [quickFXRequest?.seq]);
+
+  useEffect(() => {
+    setEditingNoteId(null);
+    setNoteDraft('');
+  }, [year, version.id]);
 
   // Organize balances in parent -> children order for clean visual hierarchy
   const orderedBalances = useMemo(() => {
@@ -156,6 +168,7 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
     setBalCurr(parent ? parent.currency : reportCurr);
     setBalDate(parent ? parent.valuation_date || todayISO() : isHistoricalYear ? `${year}-12-31` : todayISO());
     setBalEst(false);
+    setBalNote('');
     setBalQuote('');
     setShowBalForm(true);
   };
@@ -172,8 +185,45 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
     setBalCurr(b.currency);
     setBalDate(b.valuation_date || todayISO());
     setBalEst(b.is_estimated);
+    setBalNote(b.note || '');
     setBalQuote(b.source_quote || '');
     setShowBalForm(true);
+  };
+
+  const startInlineNoteEdit = (b: BalanceItem) => {
+    if (isViewingOldVersion) return;
+    setEditingNoteId(b.id);
+    setNoteDraft(b.note || '');
+  };
+
+  const cancelInlineNoteEdit = () => {
+    setEditingNoteId(null);
+    setNoteDraft('');
+  };
+
+  const saveInlineNote = async (b: BalanceItem) => {
+    if (savingNote) return;
+    const trimmed = noteDraft.trim();
+    const prev = (b.note || '').trim();
+    if (trimmed === prev) {
+      cancelInlineNoteEdit();
+      return;
+    }
+    setSavingNote(true);
+    try {
+      const updated = await api.updateBalanceNote(year, b.id, trimmed);
+      const forked = version.status === 'archived' && updated.version.status === 'draft';
+      onDetailChange(updated);
+      cancelInlineNoteEdit();
+      onToast(
+        (trimmed ? '已更新备注' : '已清空备注') +
+          (forked ? '（已自动派生修订草稿，原归档版保留）' : '')
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存备注失败');
+    } finally {
+      setSavingNote(false);
+    }
   };
 
   const submitBalance = async (e: React.FormEvent) => {
@@ -191,13 +241,14 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
         parent_item_id: balParentId,
         display_name: balName.trim(),
         platform: balPlatform.trim(),
-        item_type: balCategory === 'debt' ? 'liability' : 'asset',
+        item_type: isLiabilityCategory(balCategory) ? 'liability' : 'asset',
         category: balCategory,
         market: balMarket.trim(),
         amount: balAmount.trim(),
         currency: balCurr,
         valuation_date: balDate || todayISO(),
         is_estimated: balEst,
+        note: balNote.trim(),
         source_quote: balQuote.trim(),
         confirmed: true,
       });
@@ -274,6 +325,46 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
   };
 
   const fxSyncLabel = isHistoricalYear ? `拉取 ${year} 年末汇率` : '同步实时汇率';
+  const longTermDebt = summary.long_term_liabilities_minor ?? 0;
+  const liquidNetWorth = summary.liquid_net_worth_minor ?? summary.net_worth_minor;
+  const hasLongTermDebt = longTermDebt > 0;
+  const legacyMortgageItems = useMemo(
+    () =>
+      balances.filter(
+        (b) =>
+          b.item_type === 'liability' &&
+          b.category === 'debt' &&
+          b.source_type !== 'derived_remainder' &&
+          /房贷|按揭|住房贷|公积金贷/.test(b.display_name)
+      ),
+    [balances]
+  );
+
+  const handleMarkAsLongTermMortgage = async (b: BalanceItem) => {
+    try {
+      const updated = await api.upsertBalance(year, {
+        id: b.id,
+        account_id: b.account_id,
+        parent_item_id: b.parent_item_id || null,
+        display_name: b.display_name,
+        platform: b.platform,
+        item_type: 'liability',
+        category: 'long_term_debt',
+        market: b.market,
+        amount: minorToInputString(b.amount_minor, b.currency),
+        currency: b.currency,
+        valuation_date: b.valuation_date || todayISO(),
+        is_estimated: b.is_estimated,
+        note: b.note || '',
+        source_quote: b.source_quote || '',
+        confirmed: Boolean(b.confirmed_at),
+      });
+      onDetailChange(updated);
+      onToast(`已将「${b.display_name}」归类为长期房贷/按揭，顶部摘要将优先展示金融净值`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '更新分类失败');
+    }
+  };
 
   return (
     <section className="doc-section section-card">
@@ -401,12 +492,21 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
               />
             </div>
             <div className="field">
-              <label>来源 / 备注</label>
+              <label>备注（本人或 AI 可编辑）</label>
+              <input
+                className="input"
+                value={balNote}
+                onChange={(e) => setBalNote(e.target.value)}
+                placeholder="如：利率 3.45%、应急备用金、到期日等"
+              />
+            </div>
+            <div className="field">
+              <label>来源说明</label>
               <input
                 className="input"
                 value={balQuote}
                 onChange={(e) => setBalQuote(e.target.value)}
-                placeholder="可选，用于日后核对"
+                placeholder="可选，记录数据出处或原话"
               />
             </div>
           </div>
@@ -500,6 +600,39 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
         </form>
       )}
 
+      {/* Gentle suggestion for existing mortgage items still under short-term debt */}
+      {!isViewingOldVersion && legacyMortgageItems.length > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+            padding: '10px 18px',
+            background: 'var(--bg-subtle)',
+            borderBottom: '1px solid var(--line-hairline)',
+            fontSize: 12.5,
+          }}
+        >
+          <span className="secondary">
+            检测到「{legacyMortgageItems.map((m) => m.display_name).join('、')}」目前归在普通负债中；改为「长期房贷/按揭」后，顶部将分开展示金融净值与长期房贷。
+          </span>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {legacyMortgageItems.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                className="btn btn-sm"
+                onClick={() => handleMarkAsLongTermMortgage(m)}
+              >
+                将「{m.display_name}」归为长期房贷
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Balance Table (Desktop) + Card List (Mobile) */}
       {orderedBalances.length === 0 ? (
         <div className="secondary" style={{ padding: '24px 18px' }}>
@@ -514,6 +647,7 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
                   <th>账户 / 项目</th>
                   <th>平台与市场</th>
                   <th>类别与状态</th>
+                  <th>备注</th>
                   <th>估值日</th>
                   <th className="num">原币金额</th>
                   <th className="num">折算 ({reportCurr})</th>
@@ -575,6 +709,65 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
                           )}
                         </div>
                       </td>
+                      <td className="balance-note-cell" onClick={(e) => e.stopPropagation()}>
+                        {editingNoteId === b.id ? (
+                          <div className="balance-note-inline">
+                            <input
+                              className="input balance-note-input"
+                              value={noteDraft}
+                              autoFocus
+                              disabled={savingNote}
+                              placeholder="输入备注（Enter 保存，Esc 取消）"
+                              onChange={(e) => setNoteDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                  e.preventDefault();
+                                  saveInlineNote(b);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  cancelInlineNoteEdit();
+                                }
+                              }}
+                              aria-label={`编辑 ${b.display_name} 的备注`}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              style={{ padding: '3px 8px', fontSize: 11.5 }}
+                              disabled={savingNote}
+                              onClick={() => saveInlineNote(b)}
+                            >
+                              {savingNote ? '...' : '保存'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ padding: '3px 6px', fontSize: 11.5 }}
+                              disabled={savingNote}
+                              onClick={cancelInlineNoteEdit}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : isViewingOldVersion ? (
+                          <span className={b.note ? 'balance-note-text' : 'muted'} title={b.note || undefined}>
+                            {b.note || '—'}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className={`balance-note-trigger ${b.note ? 'has-note' : ''}`}
+                            onClick={() => startInlineNoteEdit(b)}
+                            title={b.note ? `${b.note}（点击编辑备注）` : '点击添加备注'}
+                          >
+                            {b.note ? (
+                              <span className="balance-note-text">{b.note}</span>
+                            ) : (
+                              <span className="balance-note-placeholder">+ 备注</span>
+                            )}
+                          </button>
+                        )}
+                      </td>
                       <td className="num-inline secondary">{b.valuation_date}</td>
                       <td className={`num ${signedOrig < 0 ? 'neg' : ''}`}>
                         {formatMoney(signedOrig, b.currency)} {b.currency}
@@ -603,14 +796,35 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
                 })}
               </tbody>
               <tfoot>
-                <tr>
-                  <td colSpan={5}>
-                    净资产合计{summary.is_partial ? '（已知部分）' : ''}
-                  </td>
-                  <td className={`num ${summary.net_worth_minor < 0 ? 'neg' : ''}`}>
-                    {formatMoney(summary.net_worth_minor, reportCurr)}
-                  </td>
-                </tr>
+                {hasLongTermDebt ? (
+                  <>
+                    <tr>
+                      <td colSpan={6}>
+                        金融净值（不含长期房贷）{summary.is_partial ? ' · 已知部分' : ''}
+                      </td>
+                      <td className={`num ${liquidNetWorth < 0 ? 'neg' : ''}`}>
+                        {formatMoney(liquidNetWorth, reportCurr)}
+                      </td>
+                    </tr>
+                    <tr className="tfoot-subrow">
+                      <td colSpan={6} className="muted" style={{ fontWeight: 400, fontSize: 12 }}>
+                        全口径净资产（扣除长期房贷 {formatMoney(longTermDebt, reportCurr)} {reportCurr}，未含房产估值仅供参考）
+                      </td>
+                      <td className="num muted" style={{ fontWeight: 500, fontSize: 12.5 }}>
+                        {formatMoney(summary.net_worth_minor, reportCurr)}
+                      </td>
+                    </tr>
+                  </>
+                ) : (
+                  <tr>
+                    <td colSpan={6}>
+                      净资产合计{summary.is_partial ? '（已知部分）' : ''}
+                    </td>
+                    <td className={`num ${summary.net_worth_minor < 0 ? 'neg' : ''}`}>
+                      {formatMoney(summary.net_worth_minor, reportCurr)}
+                    </td>
+                  </tr>
+                )}
               </tfoot>
             </table>
           </div>
@@ -697,15 +911,37 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
                       {formatMoney(signedOrig, b.currency)} {b.currency}
                     </span>
                   </div>
+                  {b.note && (
+                    <div className="mobile-balance-note" title={b.note}>
+                      备注：{b.note}
+                    </div>
+                  )}
                 </div>
               );
             })}
-            <div className="mobile-ledger-total">
-              <span>净资产合计{summary.is_partial ? '（已知部分）' : ''}</span>
-              <strong className={`num-inline ${summary.net_worth_minor < 0 ? 'neg' : ''}`}>
-                {formatMoney(summary.net_worth_minor, reportCurr)} {reportCurr}
-              </strong>
-            </div>
+            {hasLongTermDebt ? (
+              <div className="mobile-ledger-total" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 4 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span>金融净值（不含长期房贷）{summary.is_partial ? ' · 已知部分' : ''}</span>
+                  <strong className={`num-inline ${liquidNetWorth < 0 ? 'neg' : ''}`}>
+                    {formatMoney(liquidNetWorth, reportCurr)} {reportCurr}
+                  </strong>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }} className="muted">
+                  <span>全口径净资产（含长期房贷，未含房产估值）</span>
+                  <span className="num-inline">
+                    {formatMoney(summary.net_worth_minor, reportCurr)} {reportCurr}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="mobile-ledger-total">
+                <span>净资产合计{summary.is_partial ? '（已知部分）' : ''}</span>
+                <strong className={`num-inline ${summary.net_worth_minor < 0 ? 'neg' : ''}`}>
+                  {formatMoney(summary.net_worth_minor, reportCurr)} {reportCurr}
+                </strong>
+              </div>
+            )}
           </div>
         </>
       )}
@@ -810,6 +1046,56 @@ export const BalanceSection: React.FC<BalanceSectionProps> = ({
                   : selectedBalance.fx_rate_date
                     ? '）'
                     : ''}
+              </div>
+            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span>备注：{selectedBalance.note || <span className="muted">暂无</span>}</span>
+              {!isViewingOldVersion && editingNoteId !== selectedBalance.id && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: '2px 7px', fontSize: 11.5 }}
+                  onClick={() => startInlineNoteEdit(selectedBalance)}
+                >
+                  {selectedBalance.note ? '编辑备注' : '+ 添加备注'}
+                </button>
+              )}
+            </div>
+            {editingNoteId === selectedBalance.id && !isViewingOldVersion && (
+              <div className="balance-note-inline" style={{ marginTop: 4, maxWidth: 480 }}>
+                <input
+                  className="input balance-note-input"
+                  value={noteDraft}
+                  autoFocus
+                  disabled={savingNote}
+                  placeholder="输入备注（Enter 保存，Esc 取消）"
+                  onChange={(e) => setNoteDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      saveInlineNote(selectedBalance);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      cancelInlineNoteEdit();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={savingNote}
+                  onClick={() => saveInlineNote(selectedBalance)}
+                >
+                  {savingNote ? '保存中...' : '保存'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={savingNote}
+                  onClick={cancelInlineNoteEdit}
+                >
+                  取消
+                </button>
               </div>
             )}
             {selectedBalance.source_quote && (

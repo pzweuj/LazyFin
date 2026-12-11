@@ -235,4 +235,11 @@ ON archive_versions(year, archive_date, daily_seq)
 WHERE status = 'archived' AND archive_date != '' AND daily_seq > 0;
 `,
 	},
+	{
+		version: 4,
+		name:    "balance_item_note",
+		sql: `
+ALTER TABLE balance_items ADD COLUMN note TEXT NOT NULL DEFAULT '';
+`,
+	},
 }

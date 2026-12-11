@@ -2,6 +2,8 @@ package review
 
 import (
 	"fmt"
+	"math"
+	"math/big"
 	"sort"
 	"strings"
 )
@@ -285,6 +287,11 @@ func ComputeYearSummary(
 		sub.TotalMinor += val
 		if itemType == ItemTypeLiability {
 			summary.TotalLiabilitiesMinor += val
+			if catKey == CatLongTermDebt {
+				summary.LongTermLiabilitiesMinor += val
+			} else {
+				summary.ShortTermLiabilitiesMinor += val
+			}
 		} else {
 			summary.TotalAssetsMinor += val
 			if b.Category == CatCash {
@@ -298,8 +305,9 @@ func ComputeYearSummary(
 	}
 
 	summary.NetWorthMinor = summary.TotalAssetsMinor - summary.TotalLiabilitiesMinor
+	summary.LiquidNetWorthMinor = summary.TotalAssetsMinor - summary.ShortTermLiabilitiesMinor
 
-	// Order categories nicely (assets first, then liabilities)
+	// Order categories nicely (assets first, then short-term liabilities, then long-term mortgage)
 	catOrder := []string{
 		ItemTypeAsset + ":" + CatCash,
 		ItemTypeAsset + ":" + CatStock,
@@ -307,6 +315,7 @@ func ComputeYearSummary(
 		ItemTypeAsset + ":" + CatOtherAsset,
 		ItemTypeAsset + ":" + CatUnclassified,
 		ItemTypeLiability + ":" + CatDebt,
+		ItemTypeLiability + ":" + CatLongTermDebt,
 		ItemTypeLiability + ":" + CatUnclassified,
 	}
 	seenCat := make(map[string]bool)
@@ -679,18 +688,23 @@ func absInt64(v int64) int64 {
 	return v
 }
 
+func divRound12(v int64) int64 {
+	return RoundHalfUp(big.NewRat(v, 12))
+}
+
 // ComputePlan evaluates all next-year scenarios using the exact cashflow formula:
 // projected_ending_cash = opening_cash + (expected_income - stress_drop) - living_and_insurance - regular_debt - one_off - new_investment - extra_debt_repay
 func ComputePlan(plan NextYearPlan, baseSummary YearSummary) PlanCalculation {
 	calc := PlanCalculation{
-		Plan:                   plan,
-		BaseYearStatus:         baseSummary.Status,
-		BaseVersionNo:          baseSummary.VersionNo,
-		BaseVersionLabel:       baseSummary.VersionLabel,
-		BaseConfirmedCashMinor: baseSummary.ConfirmedCashMinor,
-		HasLiabilities:         baseSummary.TotalLiabilitiesMinor > 0,
-		TotalLiabilitiesMinor:  baseSummary.TotalLiabilitiesMinor,
-		Ready:                  true,
+		Plan:                    plan,
+		BaseYearStatus:          baseSummary.Status,
+		BaseVersionNo:           baseSummary.VersionNo,
+		BaseVersionLabel:        baseSummary.VersionLabel,
+		BaseConfirmedCashMinor:  baseSummary.ConfirmedCashMinor,
+		HasLiabilities:          baseSummary.TotalLiabilitiesMinor > 0,
+		TotalLiabilitiesMinor:   baseSummary.TotalLiabilitiesMinor,
+		MonthlyRegularDebtMinor: divRound12(plan.RegularDebtServiceMinor),
+		Ready:                   true,
 	}
 
 	if plan.ExpectedIncomeMinor == nil {
@@ -714,6 +728,28 @@ func ComputePlan(plan NextYearPlan, baseSummary YearSummary) PlanCalculation {
 		annualCoreOutflow = *plan.LivingAndInsuranceMinor + plan.RegularDebtServiceMinor
 		preAlloc = plan.OpeningCashMinor + effIncome - annualCoreOutflow - plan.OneOffExpenseMinor
 		calc.PreAllocationCashMinor = &preAlloc
+
+		mInc := divRound12(effIncome)
+		mLiv := divRound12(*plan.LivingAndInsuranceMinor)
+		mCore := divRound12(annualCoreOutflow)
+		mSurplus := divRound12(effIncome - annualCoreOutflow)
+		calc.MonthlyEffectiveIncomeMinor = &mInc
+		calc.MonthlyLivingMinor = &mLiv
+		calc.MonthlyCoreOutflowMinor = &mCore
+		calc.MonthlySurplusMinor = &mSurplus
+
+		if effIncome > 0 {
+			dsr := math.Round((float64(plan.RegularDebtServiceMinor)/float64(effIncome))*1000) / 10
+			calc.DebtServiceRatioPct = &dsr
+		}
+		if annualCoreOutflow > 0 {
+			openRunway := (float64(plan.OpeningCashMinor) / float64(annualCoreOutflow)) * 12.0
+			if openRunway < 0 {
+				openRunway = 0
+			}
+			openRunway = math.Round(openRunway*10) / 10
+			calc.OpeningCashRunwayMonths = &openRunway
+		}
 	}
 
 	calc.Scenarios = make([]ScenarioCalculation, len(plan.Scenarios))
